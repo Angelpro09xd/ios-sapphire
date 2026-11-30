@@ -87,7 +87,7 @@ for a in $D/root/Applications/*.app; do
 	[ -d "$a" ] && rm -rf "/Applications/${a##*/}"
 done
 # into /, leaving the metadata of directories that already exist alone (/, /redwood...)
-tar -C $D/root -cf - . | tar -C / -xpf - --no-overwrite-dir
+tar -C $D/root --exclude=./.restart -cf - . | tar -C / -xpf - --no-overwrite-dir
 echo "$V" > /redwood/version
 # what the per-boot steps do, now (the script exits at its once-only part: already done on this phone)
 SAPPHIRE_UPDATING=1 bash /redwood/bin/sapphire-firstboot.sh || true
@@ -108,9 +108,10 @@ done
 # marker keeps it from ever doing that twice. A plain restart keeps the active slot: iOS comes back.
 lc_after=$(cksum < $LC 2>/dev/null || true)
 RB=/var/root/.sapphire-update-restarted-$V
-if [ "$lc_before" != "$lc_after" ] && [ ! -e $RB ]; then
+# (also when the release asks for it with root/.restart: 0.1.9 brings a SpringBoard tweak and a backboardd library)
+if { [ "$lc_before" != "$lc_after" ] || [ -e $D/root/.restart ]; } && [ ! -e $RB ]; then
 	touch $RB
-	echo "launchd's job cache changed: iOS restarts once when this update is recorded"
+	echo "iOS restarts once when this update is recorded"
 	nohup bash -c "
 		for i in \$(seq 1 120); do
 			grep -q 'sapphire-update-$V' /var/root/.sapphire-updates 2>/dev/null && break
