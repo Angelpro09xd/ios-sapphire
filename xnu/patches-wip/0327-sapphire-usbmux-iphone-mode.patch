@@ -1,0 +1,1355 @@
+0327: USB iPhone mode for iTunes / Apple Mobile Device Service: 05ac:12a8 with the Apple USB Multiplexor
+interface, the device side of usbmux in the kernel (lockdownd only accepts kernel peers), switched at run
+time with kern.sweet_usb_apple (1: back to USB Ethernet after 90 s without a host; 3: a 2-minute test).
+
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -202,6 +202,18 @@
+ #define EP_RX           2               /* 0x01 bulk OUT */
+ #define EP_TX           3               /* 0x81 bulk IN */
+ #define EP_INT          5               /* 0x82 interrupt IN */
++/* 0327: Apple mode (iPhone, usbmux: bsd/dev/sweet_mux.c) */
++#define EP_MUX_RX       6               /* 0x03 bulk OUT */
++#define EP_MUX_TX       7               /* 0x83 bulk IN */
++#define EP_MAX          7
++#define UD_TRB_MRX      0x1060
++#define UD_TRB_MTX      0x1070
++#define MUX_DMA_SIZE    0x10000
++#define MUX_RX_OFF      0x0000
++#define MUX_RX_LEN      0x4000          /* = MUX_RX_CHUNK in sweet_mux.c */
++#define MUX_TX_OFF      0x8000
++#define MUX_TX_MAX      0x8000
++#define GTXFIFOSIZ(n)   (0xc300 + 4 * (n))
+ #define TRBCTL_NORMAL   (1u << 4)
+ 
+ #define UD_TXQ          32
+@@ -225,16 +237,37 @@
+ 	bool        tx_busy;
+ 	uint64_t    rx_frames, tx_frames;
+ 	/* every endpoint's transfer (control 0/1 and data), to end them on a bus reset */
+-	bool        xfer_active[EP_INT + 1];
+-	uint8_t     xfer_rsc[EP_INT + 1];
++	bool        xfer_active[EP_MAX + 1];
++	uint8_t     xfer_rsc[EP_MAX + 1];
+ 	uint32_t    resets;
+ 	/* transfers the controller finished without an event reaching us (ud_watch) */
+ 	uint32_t    lost_rx, lost_tx, stale_rx;
+ 	uint32_t    rx_rearms;      /* RX armed but silent, ended and armed again (ud_watch) */
+ 	uint32_t    halt_clears;    /* 0289: CLEAR_FEATURE(ENDPOINT_HALT) / SET_INTERFACE: sequence numbers reset */
+ 	uint64_t    watch_rx, watch_tx;
++	/* 0327: Apple mode */
++	bool        apple;          /* enumerated as an iPhone (usbmux) */
++	volatile int apple_req;     /* wanted: 0 USB Ethernet, 1 iPhone (back after 90 s without a host), 2 iPhone */
++	uint8_t     cfg_value;
++	vm_offset_t mdma;
++	uint64_t    mdma_pa;
++	bool        mrx_wait;       /* sweet_mux's ring is full: RX not armed */
++	volatile bool mrx_more;     /* it has room again */
++	volatile uint32_t mtx_len;
++	volatile int mtx_state;     /* 0 idle, 1 asked, 2 sending, 3 zero-length packet, 4 done, 5 failed, 6 abandoned */
++	uint64_t    apple_since;
++	uint64_t    mrx_bytes, mtx_bytes;
++	uint32_t    mux_lost;
+ } ud;
+ 
++extern void sweet_mux_init(void);
++extern int sweet_mux_rx(const uint8_t *p, uint32_t len);
++extern void sweet_mux_link(int up);
++extern int sweet_mux_ready(void);
++uint8_t *sweet_usb_mux_txbuf(void);
++int sweet_usb_mux_send(uint32_t len);
++void sweet_usb_mux_rx_more(void);
++
+ static inline void
+ dwc_wr(uint32_t off, uint32_t v)
+ {
+@@ -288,10 +321,9 @@
+ 
+ /* One TRB (at DMA offset trb) on physical endpoint ep: 0, or -1 if the controller refused it. */
+ static int
+-ud_start_trb(unsigned ep, uint32_t trb, uint32_t buf, uint32_t len, uint32_t ctl)
++ud_start_trb_pa(unsigned ep, uint32_t trb, uint64_t bpa, uint32_t len, uint32_t ctl)
+ {
+ 	volatile uint32_t *t = (volatile uint32_t *)(ud.dma + trb);
+-	uint64_t bpa = ud.dma_pa + buf;
+ 
+ 	t[0] = (uint32_t)bpa;
+ 	t[1] = (uint32_t)(bpa >> 32);
+@@ -299,13 +331,13 @@
+ 	t[3] = ctl | TRB_HWO | TRB_LST | TRB_ISP_IMI | TRB_IOC;
+ 	ud_sync(trb, 16);
+ 	if (len) {
+-		ud_sync(buf, len);
++		flush_dcache64((addr64_t)bpa, len, TRUE);
+ 	}
+ 	uint64_t tpa = ud.dma_pa + trb;
+ 	if (ud_epcmd(ep, DEPCMD_STARTTRANSFER, (uint32_t)(tpa >> 32), (uint32_t)tpa, 0) != 0) {
+ 		return -1;
+ 	}
+-	if (ep <= EP_INT) {
++	if (ep <= EP_MAX) {
+ 		/* the transfer resource index, for ENDTRANSFER (Linux: dwc3_gadget_ep_get_transfer_index) */
+ 		ud.xfer_rsc[ep] = (uint8_t)((dwc_rd(DEPCMD(ep)) >> 16) & 0x7f);
+ 		ud.xfer_active[ep] = true;
+@@ -314,6 +346,12 @@
+ }
+ 
+ static int
++ud_start_trb(unsigned ep, uint32_t trb, uint32_t buf, uint32_t len, uint32_t ctl)
++{
++	return ud_start_trb_pa(ep, trb, ud.dma_pa + buf, len, ctl);
++}
++
++static int
+ ud_start(unsigned ep, uint32_t buf, uint32_t len, uint32_t ctl)
+ {
+ 	return ud_start_trb(ep, ep ? UD_TRB_IN : UD_TRB_OUT, buf, len, ctl);
+@@ -323,7 +361,7 @@
+ static void
+ ud_end_transfer(unsigned ep)
+ {
+-	if (ep <= EP_INT && ud.xfer_active[ep]) {
++	if (ep <= EP_MAX && ud.xfer_active[ep]) {
+ 		ud_epcmd(ep, DEPCMD_ENDTRANSFER | DEPCMD_HIPRI_FORCERM | ((uint32_t)ud.xfer_rsc[ep] << 16), 0, 0, 0);
+ 		delay(100);
+ 		ud.xfer_active[ep] = false;
+@@ -384,6 +422,30 @@
+ };
+ static const uint8_t ud_phone_mac[ETHER_ADDR_LEN] = { 0x02, 0x00, 0x5e, 0x77, 0xee, 0x02 };
+ 
++/*
++ * 0327: Apple mode -- what iTunes' driver (AppleUSB_CCGPDriverInstall / AppleUsbMux_Install in its
++ * .inf) matches: VID 05ac, PID 12a8 (iPhone), composite, interface 1 the Apple USB Multiplexor
++ * (0xff/0xfe/0x02); Windows selects configuration 2 ("OriginalConfigurationValue"), Linux usbmuxd
++ * the one with that interface, so four identical configurations. Interface 0 is where an iPhone has
++ * PTP (Photos import): an empty placeholder for now.
++ */
++static const uint8_t ud_apple_dev_desc[18] = {
++	18, 1, 0x00, 0x02, 0x00, 0x00, 0x00, 64,
++	0xac, 0x05, 0xa8, 0x12, 0x06, 0x16, 1, 2, 3, 4,
++};
++static const uint8_t ud_apple_cfg_desc[41] = {
++	9, 2, 41, 0, 2, 1, 0, 0x80, 250,                /* configuration (value patched): 2 interfaces, 500 mA */
++	9, 4, 0, 0, 0, 0xff, 0x00, 0x00, 0,             /* interface 0: placeholder (PTP later) */
++	9, 4, 1, 0, 2, 0xff, 0xfe, 0x02, 6,             /* interface 1: Apple USB Multiplexor */
++	7, 5, 0x83, 0x02, 0x00, 0x02, 0,                /* ep 0x83 bulk IN, 512 */
++	7, 5, 0x03, 0x02, 0x00, 0x02, 0,                /* ep 0x03 bulk OUT, 512 */
++};
++static const char *const ud_apple_strings[] = {
++	NULL, "Apple Inc.", "iPhone", NULL, NULL, "PTP", "Apple USB Multiplexor",
++};
++/* The UDID lockdownd reports (kern.sweet_usb_serial, set before switching) */
++static char ud_apple_serial[48] = "5357454554000000000000000000000000000001";
++
+ static uint32_t
+ ud_string(unsigned idx, uint8_t *out)
+ {
+@@ -391,10 +453,21 @@
+ 		out[0] = 4; out[1] = 3; out[2] = 0x09; out[3] = 0x04;   /* en-US */
+ 		return 4;
+ 	}
+-	if (idx >= sizeof(ud_strings) / sizeof(ud_strings[0])) {
+-		return 0;
++	const char *str;
++	if (ud.apple) {
++		if (idx >= sizeof(ud_apple_strings) / sizeof(ud_apple_strings[0])) {
++			return 0;
++		}
++		str = idx == 3 ? ud_apple_serial : ud_apple_strings[idx];
++		if (str == NULL) {
++			return 0;
++		}
++	} else {
++		if (idx >= sizeof(ud_strings) / sizeof(ud_strings[0])) {
++			return 0;
++		}
++		str = ud_strings[idx];
+ 	}
+-	const char *str = ud_strings[idx];
+ 	uint32_t n = 2;
+ 	for (; *str && n < 126; str++) {
+ 		out[n++] = (uint8_t)*str;
+@@ -408,6 +481,7 @@
+ static void ud_rx_arm(void);
+ static void ud_tx_kick_locked(void);
+ static void ud_ep_reset_seq(unsigned ep);
++static void ud_mux_rx_arm(void);
+ 
+ /*
+  * 0290: what the controller and the host did, kept for after a dead link (the console log goes
+@@ -472,6 +546,8 @@
+ 	printf("SWEET USB: ECM endpoints configured\n");
+ }
+ 
++static void ud_configure_apple(uint8_t value);
++
+ static void
+ ud_setup(void)
+ {
+@@ -489,12 +565,29 @@
+ 	ud.data_in = (type & 0x80) != 0;
+ 	if ((type & 0x60) == 0x20) {    /* class request (e.g. SET_ETHERNET_PACKET_FILTER) */
+ 		ok = (length == 0);
++	} else if ((type & 0x60) == 0x40 && ud.apple && (req == 0x40 || req == 0x52) && !(type & 0x80)) {
++		/* Apple vendor requests: 0x40 extra charging current, 0x52 set USB mode: accepted.
++		 * 0x45 (get USB mode) stays stalled: answered (mode 1), Windows' Apple driver kept asking and never configured */
+ 	} else if ((type & 0x60) != 0) {
+ 		ok = false;
+ 	} else if (req == 6) {          /* GET_DESCRIPTOR */
+ 		switch (value >> 8) {
+-		case 1: memcpy(data, ud_dev_desc, sizeof(ud_dev_desc)); n = sizeof(ud_dev_desc); break;
+-		case 2: memcpy(data, ud_cfg_desc, sizeof(ud_cfg_desc)); n = sizeof(ud_cfg_desc); break;
++		case 1:
++			if (ud.apple) {
++				memcpy(data, ud_apple_dev_desc, sizeof(ud_apple_dev_desc)); n = sizeof(ud_apple_dev_desc);
++			} else {
++				memcpy(data, ud_dev_desc, sizeof(ud_dev_desc)); n = sizeof(ud_dev_desc);
++			}
++			break;
++		case 2:
++			if (ud.apple) {
++				ok = (value & 0xff) < 4;
++				memcpy(data, ud_apple_cfg_desc, sizeof(ud_apple_cfg_desc)); n = sizeof(ud_apple_cfg_desc);
++				data[5] = (uint8_t)((value & 0xff) + 1);
++			} else {
++				memcpy(data, ud_cfg_desc, sizeof(ud_cfg_desc)); n = sizeof(ud_cfg_desc);
++			}
++			break;
+ 		case 3: n = ud_string(value & 0xff, data); ok = n != 0; break;
+ 		default: ok = false; break;
+ 		}
+@@ -503,16 +596,26 @@
+ 		dwc_wr(DCFG, dcfg | ((uint32_t)(value & 0x7f) << 3));
+ 		printf("SWEET USB: address %u\n", value & 0x7f);
+ 	} else if (req == 9) {          /* SET_CONFIGURATION */
+-		if (value == 1) {
++		if (ud.apple) {
++			if (value >= 1 && value <= 4) {
++				ud_configure_apple((uint8_t)value);
++			}
++		} else if (value == 1) {
+ 			ud_configure();
++			ud.cfg_value = 1;
+ 		}
+ 		printf("SWEET USB: configured (%u)\n", value);
+ 	} else if (req == 8) {          /* GET_CONFIGURATION */
+-		data[0] = ud.configured ? 1 : 0; n = 1;
++		data[0] = ud.configured ? ud.cfg_value : 0; n = 1;
+ 	} else if (req == 0) {          /* GET_STATUS */
+ 		data[0] = 0; data[1] = 0; n = 2;
+ 	} else if (req == 11) {         /* SET_INTERFACE */
+-		if (index == 1) {
++		if (index == 1 && ud.apple) {
++			if (ud.configured) {
++				ud_ep_reset_seq(EP_MUX_RX);
++				ud_ep_reset_seq(EP_MUX_TX);
++			}
++		} else if (index == 1) {
+ 			if (value == 1 && ud.configured && ud.lock != NULL) {
+ 				ud_ep_reset_seq(EP_RX);  /* 0289: a new alternate setting starts at DATA0 */
+ 				ud_ep_reset_seq(EP_TX);
+@@ -527,7 +630,13 @@
+ 	} else if (req == 1 && (type & 0x1f) == 2 && value == 0) { /* CLEAR_FEATURE(ENDPOINT_HALT) */
+ 		unsigned a = index & 0xff;
+ 		if (ud.configured && ud.lock != NULL) {
+-			if (a == 0x01) {
++			if (ud.apple) {
++				if (a == 0x03) {
++					ud_ep_reset_seq(EP_MUX_RX);
++				} else if (a == 0x83) {
++					ud_ep_reset_seq(EP_MUX_TX);
++				}
++			} else if (a == 0x01) {
+ 				ud_ep_reset_seq(EP_RX);
+ 			} else if (a == 0x81) {
+ 				ud_ep_reset_seq(EP_TX);
+@@ -558,6 +667,173 @@
+ 	}
+ }
+ 
++/* ---- 0327: usbmux data path (the protocol is in sweet_mux.c) ---- */
++
++static void
++ud_mux_rx_arm(void)
++{
++	uint64_t pa = ud.mdma_pa + MUX_RX_OFF;
++	if (ud.mdma == 0) {
++		return;
++	}
++	if (ud_start_trb_pa(EP_MUX_RX, UD_TRB_MRX, pa, MUX_RX_LEN, TRBCTL_NORMAL) != 0) {
++		ud.xfer_active[EP_MUX_RX] = true;
++		ud_end_transfer(EP_MUX_RX);
++		(void)ud_start_trb_pa(EP_MUX_RX, UD_TRB_MRX, pa, MUX_RX_LEN, TRBCTL_NORMAL);
++	}
++}
++
++static void
++ud_mux_rx_done(void)
++{
++	volatile uint32_t *t = (volatile uint32_t *)(ud.dma + UD_TRB_MRX);
++	ud_sync(UD_TRB_MRX, 16);
++	for (int i = 0; (t[3] & TRB_HWO) && i < 100; i++) {   /* 0291: the write-back can come late */
++		delay(10);
++		ud_sync(UD_TRB_MRX, 16);
++	}
++	if (t[3] & TRB_HWO) {
++		ud.mux_lost++;
++		ud_mux_rx_arm();
++		return;
++	}
++	uint32_t n = MUX_RX_LEN - (t[2] & 0xffffff);
++	flush_dcache64((addr64_t)(ud.mdma_pa + MUX_RX_OFF), MUX_RX_LEN, TRUE);
++	ud.mrx_bytes += n;
++	int room = n ? sweet_mux_rx((const uint8_t *)(ud.mdma + MUX_RX_OFF), n) : 1;
++	if (room) {
++		ud_mux_rx_arm();
++	} else {
++		ud.mrx_wait = true;
++	}
++}
++
++static void
++ud_mux_tx_done(void)
++{
++	if (ud.mtx_state == 2 && ud.mtx_len != 0 && (ud.mtx_len % 512) == 0 &&
++	    ud_start_trb_pa(EP_MUX_TX, UD_TRB_MTX, ud.mdma_pa + MUX_TX_OFF, 0, TRBCTL_NORMAL) == 0) {
++		ud.mtx_state = 3;       /* the zero-length packet that ends a transfer of whole packets */
++		return;
++	}
++	if (ud.mtx_state == 2 || ud.mtx_state == 3) {
++		ud.mtx_state = 4;
++		thread_wakeup((event_t)&ud.mtx_state);
++	} else if (ud.mtx_state == 6) {
++		ud.mtx_state = 0;
++	}
++}
++
++/* From ud_thread: start what sweet_mux asked for. */
++static void
++ud_mux_poll(void)
++{
++	if (ud.mtx_state == 1) {
++		if (ud.apple && ud.configured &&
++		    ud_start_trb_pa(EP_MUX_TX, UD_TRB_MTX, ud.mdma_pa + MUX_TX_OFF, ud.mtx_len, TRBCTL_NORMAL) == 0) {
++			ud.mtx_state = 2;
++			ud.mtx_bytes += ud.mtx_len;
++		} else {
++			ud.mtx_state = 5;
++			thread_wakeup((event_t)&ud.mtx_state);
++		}
++	} else if (ud.mtx_state == 6) {
++		ud_end_transfer(EP_MUX_TX);
++		ud.mtx_state = 0;
++	}
++	if (ud.mrx_wait && ud.mrx_more) {
++		ud.mrx_wait = false;
++		ud.mrx_more = false;
++		if (ud.apple && ud.configured) {
++			ud_mux_rx_arm();
++		}
++	}
++}
++
++uint8_t *
++sweet_usb_mux_txbuf(void)
++{
++	return ud.mdma ? (uint8_t *)(ud.mdma + MUX_TX_OFF) : NULL;
++}
++
++/* One transfer to the host (sweet_mux's TX lock held): 0, or an errno. */
++int
++sweet_usb_mux_send(uint32_t len)
++{
++	uint64_t deadline;
++	if (ud.mdma == 0 || len > MUX_TX_MAX) {
++		return EINVAL;
++	}
++	clock_interval_to_deadline(3000, NSEC_PER_MSEC, &deadline);
++	while (ud.mtx_state != 0) {     /* an abandoned transfer being ended */
++		if (mach_absolute_time() > deadline) {
++			return ETIMEDOUT;
++		}
++		ud_sleep_ms(2);
++	}
++	if (!ud.apple || !ud.configured) {
++		return ENXIO;
++	}
++	ud.mtx_len = len;
++	__asm__ volatile ("dmb ish" ::: "memory");
++	ud.mtx_state = 1;
++	thread_wakeup((event_t)&ud.sleep_chan);
++	clock_interval_to_deadline(3000, NSEC_PER_MSEC, &deadline);
++	for (;;) {
++		uint64_t dl;
++		clock_interval_to_deadline(20, NSEC_PER_MSEC, &dl);
++		(void)assert_wait_deadline((event_t)&ud.mtx_state, THREAD_UNINT, dl);
++		int st = ud.mtx_state;
++		if (st == 4 || st == 5 || st == 0 || mach_absolute_time() > deadline) {
++			clear_wait(current_thread(), THREAD_AWAKENED);
++			if (st == 4) {
++				ud.mtx_state = 0;
++				return 0;
++			}
++			if (st == 5 || st == 0) {
++				ud.mtx_state = 0;
++				return EIO;
++			}
++			ud.mtx_state = 6;       /* ud_thread ends it */
++			thread_wakeup((event_t)&ud.sleep_chan);
++			return ETIMEDOUT;
++		}
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
++void
++sweet_usb_mux_rx_more(void)
++{
++	ud.mrx_more = true;
++	thread_wakeup((event_t)&ud.sleep_chan);
++}
++
++static void
++ud_configure_apple(uint8_t value)
++{
++	ud.cfg_value = value;
++	if (ud.configured) {
++		return;
++	}
++	if (ud_epcmd(0, DEPCMD_DEPSTARTCFG | (2u << 16), 0, 0, 0) ||
++	    ud_epcmd(EP_MUX_RX, DEPCMD_SETEPCONFIG, (2u << 1) | (512u << 3), (1u << 8) | ((uint32_t)EP_MUX_RX << 25), 0) ||
++	    ud_epcmd(EP_MUX_RX, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0) ||
++	    ud_epcmd(EP_MUX_TX, DEPCMD_SETEPCONFIG, (2u << 1) | (512u << 3) | (1u << 17), (1u << 8) | ((uint32_t)EP_MUX_TX << 25), 0) ||
++	    ud_epcmd(EP_MUX_TX, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0)) {
++		printf("SWEET USB: usbmux endpoints setup failed\n");
++		return;
++	}
++	dwc_wr(DALEPENA, dwc_rd(DALEPENA) | (1u << EP_MUX_RX) | (1u << EP_MUX_TX));
++	ud.configured = true;
++	ud.mrx_wait = false;
++	ud.mrx_more = false;
++	ud.mtx_state = 0;
++	sweet_mux_link(1);
++	ud_mux_rx_arm();
++	printf("SWEET USB: usbmux endpoints configured (configuration %u)\n", value);
++}
++
+ /* ---- network interface (ue0) ---- */
+ 
+ /*
+@@ -586,6 +862,18 @@
+ 	} else if (ep == EP_INT) {
+ 		ud_end_transfer(EP_INT);
+ 		(void)ud_epcmd(EP_INT, DEPCMD_CLEARSTALL, 0, 0, 0);
++	} else if (ep == EP_MUX_RX) {
++		ud_end_transfer(EP_MUX_RX);
++		(void)ud_epcmd(EP_MUX_RX, DEPCMD_CLEARSTALL, 0, 0, 0);
++		ud_mux_rx_arm();
++	} else if (ep == EP_MUX_TX) {
++		bool sending = ud.mtx_state == 2 || ud.mtx_state == 3;
++		ud_end_transfer(EP_MUX_TX);
++		(void)ud_epcmd(EP_MUX_TX, DEPCMD_CLEARSTALL, 0, 0, 0);
++		if (sending) {
++			ud.mtx_state = 5;       /* that packet is lost: the connection fails, the link goes on */
++			thread_wakeup((event_t)&ud.mtx_state);
++		}
+ 	}
+ }
+ 
+@@ -695,7 +983,7 @@
+ ud_if_output(ifnet_t ifp, mbuf_t m)
+ {
+ 	lck_mtx_lock(ud.lock);
+-	if (ud.txq_count == UD_TXQ || !ud.configured) {
++	if (ud.txq_count == UD_TXQ || !ud.configured || ud.apple) {
+ 		lck_mtx_unlock(ud.lock);
+ 		mbuf_freem(m);
+ 		ifnet_stat_increment_out(ifp, 0, 0, 1);
+@@ -817,10 +1105,20 @@
+ static void
+ ud_bus_reset(void)
+ {
+-	for (unsigned ep = EP_RX; ep <= EP_INT; ep++) {
++	for (unsigned ep = EP_RX; ep <= EP_MAX; ep++) {
+ 		ud_end_transfer(ep);
+ 	}
+-	dwc_wr(DALEPENA, dwc_rd(DALEPENA) & ~((1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT)));
++	dwc_wr(DALEPENA, dwc_rd(DALEPENA) & ~((1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT) |
++	    (1u << EP_MUX_RX) | (1u << EP_MUX_TX)));
++	if (ud.mtx_state == 6) {
++		ud.mtx_state = 0;
++	} else if (ud.mtx_state != 0 && ud.mtx_state != 4) {
++		ud.mtx_state = 5;
++		thread_wakeup((event_t)&ud.mtx_state);
++	}
++	ud.mrx_wait = false;
++	ud.mrx_more = false;
++	sweet_mux_link(0);
+ 	if (ud.lock != NULL) {
+ 		lck_mtx_lock(ud.lock);
+ 	}
+@@ -878,9 +1176,17 @@
+ 	if (ep >= EP_RX && ep <= EP_INT && (type != 1 || (status & 1))) {   /* not a completion, or a bus error */
+ 		ut("EV", ev, (uint32_t)ud.rx_frames);
+ 	}
+-	if (ep <= EP_INT && type == 1) {
++	if (ep <= EP_MAX && type == 1) {
+ 		ud.xfer_active[ep] = false;
+ 	}
++	if (ep == EP_MUX_RX && type == 1) {
++		ud_mux_rx_done();
++		return;
++	}
++	if (ep == EP_MUX_TX && type == 1) {
++		ud_mux_tx_done();
++		return;
++	}
+ 	if (ep == EP_RX && type == 1) {
+ 		ud_rx_done();
+ 		return;
+@@ -940,7 +1246,34 @@
+ 	volatile uint32_t *rt = (volatile uint32_t *)(ud.dma + UD_TRB_RX);
+ 	volatile uint32_t *tt = (volatile uint32_t *)(ud.dma + UD_TRB_TX);
+ 
+-	if (!ud.configured || ud.lock == NULL) {
++	if (ud.apple && ud.configured) {
++		/* usbmux transfers the controller finished without an event */
++		static int mrx_seen, mtx_seen;
++		static uint64_t last_mrx, last_mtx;
++		volatile uint32_t *mr = (volatile uint32_t *)(ud.dma + UD_TRB_MRX);
++		volatile uint32_t *mt = (volatile uint32_t *)(ud.dma + UD_TRB_MTX);
++		ud_sync(UD_TRB_MRX, 16);
++		ud_sync(UD_TRB_MTX, 16);
++		bool ri = ud.xfer_active[EP_MUX_RX] && !(mr[3] & TRB_HWO) && ud.mrx_bytes == last_mrx;
++		bool ti = (ud.mtx_state == 2 || ud.mtx_state == 3) && !(mt[3] & TRB_HWO) && ud.mtx_bytes == last_mtx;
++		mrx_seen = ri ? mrx_seen + 1 : 0;
++		mtx_seen = ti ? mtx_seen + 1 : 0;
++		if (mrx_seen >= 2) {
++			mrx_seen = 0;
++			ud.mux_lost++;
++			ud.xfer_active[EP_MUX_RX] = false;
++			ud_mux_rx_done();
++		}
++		if (mtx_seen >= 2) {
++			mtx_seen = 0;
++			ud.mux_lost++;
++			ud.xfer_active[EP_MUX_TX] = false;
++			ud_mux_tx_done();
++		}
++		last_mrx = ud.mrx_bytes;
++		last_mtx = ud.mtx_bytes;
++	}
++	if (!ud.configured || ud.lock == NULL || ud.apple) {
+ 		rx_seen = tx_seen = false;
+ 		return;
+ 	}
+@@ -1008,7 +1341,7 @@
+ sysctl_sweet_usb_stats SYSCTL_HANDLER_ARGS
+ {
+ #pragma unused(oidp, arg1, arg2)
+-	char buf[320];
++	char buf[480];
+ 	uint32_t rx3 = 0, tx3 = 0, dsts = 0;
+ 	if (ud.dma != 0) {
+ 		ud_sync(UD_TRB_RX, 16);
+@@ -1021,6 +1354,10 @@
+ 	    "frames (trb %08x, busy %d, queue %u); without event: rx %u tx %u, late rx %u; rx rearms %u; halt clears %u; DSTS %08x",
+ 	    ud.configured, ud.events, ud.resets, ud.rx_frames, rx3, ud.xfer_active[EP_RX], ud.tx_frames, tx3,
+ 	    ud.tx_busy, ud.txq_count, ud.lost_rx, ud.lost_tx, ud.stale_rx, ud.rx_rearms, ud.halt_clears, dsts);
++	size_t l = strlen(buf);
++	snprintf(buf + l, sizeof(buf) - l, "; mode %s (wanted %d), configuration %u; usbmux rx %llu bytes tx %llu bytes, "
++	    "tx state %d, rx waiting %d, lost %u", ud.apple ? "iPhone" : "Ethernet", ud.apple_req, ud.cfg_value,
++	    ud.mrx_bytes, ud.mtx_bytes, ud.mtx_state, ud.mrx_wait, ud.mux_lost);
+ 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+ }
+ static int
+@@ -1043,6 +1380,74 @@
+ SYSCTL_PROC(_kern, OID_AUTO, sweet_usb_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+     0, 0, sysctl_sweet_usb_stats, "A", "USB Ethernet gadget state");
+ 
++/* 0327: 0 USB Ethernet, 1 iPhone (back to Ethernet if no usbmux host in 90 s), 2 iPhone, 3 iPhone for 2 minutes */
++static int
++sysctl_sweet_usb_apple SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	int v = ud.apple_req;
++	int err = sysctl_handle_int(oidp, &v, 0, req);
++	if (err != 0 || req->newptr == USER_ADDR_NULL) {
++		return err;
++	}
++	if (v < 0 || v > 3) {
++		return EINVAL;
++	}
++	ud.apple_req = v;
++	thread_wakeup((event_t)&ud.sleep_chan);
++	return 0;
++}
++SYSCTL_PROC(_kern, OID_AUTO, sweet_usb_apple, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_sweet_usb_apple, "I", "USB mode: 0 Ethernet, 1 iPhone with fallback, 2 iPhone");
++SYSCTL_STRING(_kern, OID_AUTO, sweet_usb_serial, CTLFLAG_RW | CTLFLAG_LOCKED,
++    ud_apple_serial, sizeof(ud_apple_serial), "USB serial number in iPhone mode (the UDID)");
++
++/*
++ * 0327: re-enumerate in the other mode: soft disconnect (run/stop off), endpoint 0 set up again,
++ * connect. The host sees the cable pulled and a new device.
++ */
++static void
++ud_switch_mode(bool apple)
++{
++	printf("SWEET USB: switching to %s mode\n", apple ? "iPhone (usbmux)" : "USB Ethernet");
++	ut("MOD", apple, 0);
++	ud_bus_reset();
++	ud_end_transfer(0);
++	ud_end_transfer(1);
++	dwc_wr(DCTL, dwc_rd(DCTL) & ~DCTL_RUN_STOP);
++	int i;
++	for (i = 0; i < 500 && !(dwc_rd(DSTS) & DSTS_DEVCTRLHLT); i++) {
++		delay(1000);
++	}
++	uint32_t count = dwc_rd(GEVNTCOUNT) & 0xffff;
++	if (count) {
++		ud.evt_pos = (ud.evt_pos + count) % UD_EVT_SIZE;
++		dwc_wr(GEVNTCOUNT, count);
++	}
++	ud_sleep_ms(700);
++	ud.apple = apple;
++	ud.configured = false;
++	ud.cfg_value = 0;
++	dwc_wr(DCFG, dwc_rd(DCFG) & ~(0x7fu << 3));
++	if (ud_epcmd(0, DEPCMD_DEPSTARTCFG, 0, 0, 0) ||
++	    ud_epcmd(0, DEPCMD_SETEPCONFIG, (0u << 1) | (512u << 3), (1u << 8) | (1u << 10) | (0u << 25), 0) ||
++	    ud_epcmd(0, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0) ||
++	    ud_epcmd(1, DEPCMD_SETEPCONFIG, (0u << 1) | (512u << 3), (1u << 8) | (1u << 10) | (1u << 25), 0) ||
++	    ud_epcmd(1, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0)) {
++		printf("SWEET USB: endpoint 0 setup failed after the switch\n");
++	}
++	dwc_wr(DALEPENA, 0x3);
++	ud.xfer_active[0] = ud.xfer_active[1] = false;
++	ud.state = EP0_SETUP;
++	ud_start_setup();
++	dwc_wr(DCTL, dwc_rd(DCTL) | DCTL_RUN_STOP);
++	for (i = 0; i < 500 && (dwc_rd(DSTS) & DSTS_DEVCTRLHLT); i++) {
++		delay(1000);
++	}
++	ud.apple_since = mach_absolute_time();
++	printf("SWEET USB: %s mode, running (DSTS 0x%08x)\n", apple ? "iPhone" : "USB Ethernet", dwc_rd(DSTS));
++}
++
+ static void
+ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+@@ -1061,8 +1466,26 @@
+ 			}
+ 			dwc_wr(GEVNTCOUNT, count);
+ 		}
++		if (ud.apple) {
++			ud_mux_poll();
++		}
++		if ((ud.apple_req != 0) != ud.apple) {
++			ud_switch_mode(ud.apple_req != 0);
++		}
+ 		if ((ticks % 500) == 0) {
+ 			ud_watch();
++			/* iPhone mode asked with fallback and no usbmux host after 90 s: back to Ethernet */
++			uint64_t ns;
++			absolutetime_to_nanoseconds(mach_absolute_time() - ud.apple_since, &ns);
++			if (ud.apple && ud.apple_req == 1 && !sweet_mux_ready() && ns > 90ull * NSEC_PER_SEC) {
++				printf("SWEET USB: no usbmux host in 90 s: back to USB Ethernet\n");
++				ud.apple_req = 0;
++			}
++			/* 3: a test -- iPhone for 2 minutes, then back to Ethernet (its log comes with it) */
++			if (ud.apple && ud.apple_req == 3 && ns > 120ull * NSEC_PER_SEC) {
++				printf("SWEET USB: 2-minute iPhone test over: back to USB Ethernet\n");
++				ud.apple_req = 0;
++			}
+ 		}
+ 		if ((++ticks % 30000) == 0) {
+ 			printf("SWEET USB: ue0 rx %llu tx %llu frames\n", ud.rx_frames, ud.tx_frames);
+@@ -1097,7 +1520,7 @@
+ 	to.sin_addr.s_addr = htonl(0xc0a80701);         /* 192.168.7.1 */
+ 	for (;;) {
+ 		ud_sleep_ms(100);
+-		if (!ud.configured) {
++		if (!ud.configured || ud.apple) {
+ 			continue;
+ 		}
+ 		if (so == NULL && sock_socket(PF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, NULL, &so) != 0) {
+@@ -1135,6 +1558,15 @@
+ 		return;
+ 	}
+ 	ud.dma_pa = ptoa_64(pn);
++	if (kmem_alloc_contig(kernel_map, &ud.mdma, MUX_DMA_SIZE, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
++		ppnum_t mpn = pmap_find_phys(kernel_pmap, (addr64_t)ud.mdma);
++		ud.mdma_pa = mpn ? ptoa_64(mpn) : 0;
++		if (!mpn) {
++			ud.mdma = 0;
++		}
++	}
++	sweet_mux_init();
+ 	ud_if_create();
+ 
+ 	/* Device controller soft reset (PHY and global setup stay as ABL left them). */
+@@ -1190,6 +1622,12 @@
+ 		delay(1000);
+ 	}
+ 	printf("SWEET USB: running (DSTS 0x%08x after %d ms), DMA at 0x%llx\n", dwc_rd(DSTS), i, ud.dma_pa);
++	printf("SWEET USB: TX FIFOs %08x %08x %08x %08x %08x; usbmux DMA at 0x%llx\n", dwc_rd(GTXFIFOSIZ(0)),
++	    dwc_rd(GTXFIFOSIZ(1)), dwc_rd(GTXFIFOSIZ(2)), dwc_rd(GTXFIFOSIZ(3)), dwc_rd(GTXFIFOSIZ(4)), ud.mdma_pa);
++	int apple = 0;
++	if (PE_parse_boot_argn("sweetusbapple", &apple, sizeof(apple)) && apple >= 0 && apple <= 2) {
++		ud.apple_req = apple;   /* ud_thread switches */
++	}
+ 	if (kernel_thread_start(ud_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -127,6 +127,7 @@
+ bsd/dev/sweet_reboot.c			standard
+ bsd/dev/sweet_inject.c			standard
+ bsd/dev/sweet_usb.c			standard
++bsd/dev/sweet_mux.c			standard
+ bsd/dev/sweet_pdp.c			standard
+ bsd/dev/sweet_qsee_ctl.c		standard
+ bsd/dev/mem.c				standard
+--- /dev/null
++++ b/bsd/dev/sweet_mux.c
+@@ -0,0 +1,637 @@
++/*
++ * SWEET 0327: the device side of usbmux, the protocol iTunes / Apple Mobile Device Service (and
++ * libimobiledevice's usbmuxd) speak to an iPhone over its "Apple USB Multiplexor" interface
++ * (class 0xff/0xfe/0x02, bsd/dev/sweet_usb.c in its Apple mode).
++ *
++ * On an iPhone this is AppleUSBDeviceMux, in the kernel: lockdownd only accepts a connection on
++ * 127.0.0.1:62078 whose other end is the kernel ("non kernel peer, pid %d!" in peer_is_safe), so the
++ * connections are made here with kernel sockets too.
++ *
++ * Wire format (usbmuxd device.c): a header { protocol, length (whole packet), [magic 0xfeedface,
++ * tx_seq, rx_seq] } in big endian, 8 bytes until the version exchange and 16 after it; protocol 0 =
++ * version { major, minor, pad }, 2 = setup, 6 = TCP: a 20-byte TCP header (no checksum) + data. The
++ * host opens a connection with SYN to a device port, the device answers SYN|ACK or RST, data goes
++ * with ACK, either side ends it with RST. Windows are in units of 256 bytes.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/kpi_socket.h>
++#include <sys/socket.h>
++#include <sys/sysctl.h>
++#include <netinet/in.h>
++#include <kern/thread.h>
++#include <kern/locks.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++
++extern uint8_t *sweet_usb_mux_txbuf(void);
++extern int sweet_usb_mux_send(uint32_t len);
++extern void sweet_usb_mux_rx_more(void);
++
++void sweet_mux_init(void);
++int sweet_mux_rx(const uint8_t *p, uint32_t len);
++void sweet_mux_link(int up);
++int sweet_mux_ready(void);
++
++#define MUX_PROTO_VERSION       0
++#define MUX_PROTO_CONTROL       1
++#define MUX_PROTO_SETUP         2
++#define MUX_PROTO_TCP           6
++
++#define TH_FIN  0x01
++#define TH_SYN  0x02
++#define TH_RST  0x04
++#define TH_ACK  0x10
++
++#define MUX_RING        0x20000         /* bytes from the host not parsed yet */
++#define MUX_RX_CHUNK    0x4000          /* one bulk OUT transfer (sweet_usb.c) */
++#define MUX_PKT_MAX     0x10000
++#define MUX_DATA_MAX    16000           /* device -> host data per packet */
++#define MUX_WIN         0x200           /* our window: 0x200 * 256 = 128 KiB */
++#define MUX_NCONN       16
++
++static lck_grp_t *mux_grp;
++static lck_mtx_t *mux_lck;              /* ring, connections */
++static lck_mtx_t *mux_tx_lck;           /* the USB IN buffer */
++static uint8_t mux_ring[MUX_RING];
++static uint32_t ring_head, ring_len;
++static bool ring_wants_more;            /* sweet_usb.c stopped arming RX: ring full */
++static int mux_link;                    /* 1: configured */
++static uint32_t mux_link_gen;           /* changes at every link reset */
++static int mux_version;                 /* 0 until the version exchange */
++static uint16_t mux_tx_seq, mux_rx_seq;
++static uint8_t mux_pkt[MUX_PKT_MAX];
++
++static struct mconn {
++	bool        used;
++	bool        open;           /* connected to the local port, SYN|ACK sent */
++	bool        host_closed;    /* RST from the host, or link reset */
++	uint32_t    gen;            /* mux_link_gen it belongs to */
++	uint16_t    hport, dport;   /* host's port, device's port */
++	socket_t    so;
++	uint32_t    busy;           /* the parser is using so */
++	uint32_t    my_seq;         /* next byte we send */
++	uint32_t    host_acked;     /* what the host acknowledged */
++	uint32_t    host_win;       /* bytes */
++	uint32_t    host_next;      /* next byte expected from the host (our ack) */
++	uint8_t     buf[MUX_DATA_MAX];
++} mux_conns[MUX_NCONN];
++
++static struct {
++	uint64_t rx_bytes, tx_bytes, packets_in, packets_out;
++	uint32_t versions, conns, conn_fail, resets, bad, send_err;
++	uint32_t last_dport;
++} ms;
++
++static inline uint32_t
++be32(const uint8_t *p)
++{
++	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
++}
++static inline uint16_t
++be16(const uint8_t *p)
++{
++	return (uint16_t)(p[0] << 8 | p[1]);
++}
++static inline void
++put32(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
++}
++static inline void
++put16(uint8_t *p, uint16_t v)
++{
++	p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v;
++}
++
++/* One packet to the host: body (non-TCP) or a TCP header + data. 0 or an errno. */
++static int
++mux_send(uint32_t proto, const void *body, uint32_t blen, uint8_t flags,
++    uint16_t sport, uint16_t dport, uint32_t seq, uint32_t ack, const void *data, uint32_t dlen)
++{
++	lck_mtx_lock(mux_tx_lck);
++	uint8_t *b = sweet_usb_mux_txbuf();
++	uint32_t hl = mux_version >= 2 ? 16 : 8;
++	uint32_t n = hl;
++	if (b == NULL) {
++		lck_mtx_unlock(mux_tx_lck);
++		return ENXIO;
++	}
++	if (proto == MUX_PROTO_TCP) {
++		uint8_t *th = b + hl;
++		bzero(th, 20);
++		put16(th + 0, sport);
++		put16(th + 2, dport);
++		put32(th + 4, seq);
++		put32(th + 8, ack);
++		th[12] = 0x50;
++		th[13] = flags;
++		put16(th + 14, MUX_WIN);
++		n += 20;
++		if (dlen) {
++			memcpy(b + n, data, dlen);
++			n += dlen;
++		}
++	} else if (blen) {
++		memcpy(b + n, body, blen);
++		n += blen;
++	}
++	put32(b + 0, proto);
++	put32(b + 4, n);
++	if (hl == 16) {
++		put32(b + 8, 0xfeedface);
++		put16(b + 12, mux_tx_seq);
++		put16(b + 14, mux_rx_seq);
++		mux_tx_seq++;
++	}
++	int err = sweet_usb_mux_send(n);
++	if (err == 0) {
++		ms.packets_out++;
++		ms.tx_bytes += n;
++	} else {
++		ms.send_err++;
++	}
++	lck_mtx_unlock(mux_tx_lck);
++	return err;
++}
++
++static int
++mux_send_tcp(struct mconn *c, uint8_t flags, const void *data, uint32_t dlen)
++{
++	return mux_send(MUX_PROTO_TCP, NULL, 0, flags, c->dport, c->hport, c->my_seq, c->host_next, data, dlen);
++}
++
++static void
++mux_send_rst(uint16_t dport, uint16_t hport, uint32_t ack)
++{
++	(void)mux_send(MUX_PROTO_TCP, NULL, 0, TH_RST | TH_ACK, dport, hport, 0, ack, NULL, 0);
++}
++
++static bool
++mux_conn_dead(struct mconn *c)
++{
++	return c->host_closed || c->gen != mux_link_gen;
++}
++
++/* A connection's thread: connect to 127.0.0.1:dport, then local -> host until either side ends. */
++static void
++mux_conn_thread(void *arg, wait_result_t wr __unused)
++{
++	struct mconn *c = arg;
++	socket_t so = NULL;
++	struct sockaddr_in sin;
++	errno_t err;
++
++	bzero(&sin, sizeof(sin));
++	sin.sin_len = sizeof(sin);
++	sin.sin_family = AF_INET;
++	sin.sin_port = htons(c->dport);
++	sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++	err = sock_socket(PF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, NULL, &so);
++	if (err == 0) {
++		err = sock_connect(so, (struct sockaddr *)&sin, 0);
++	}
++	lck_mtx_lock(mux_lck);
++	if (err != 0 || mux_conn_dead(c)) {
++		bool tell = err != 0 && !mux_conn_dead(c);
++		ms.conn_fail++;
++		lck_mtx_unlock(mux_lck);
++		if (tell) {
++			printf("SWEET MUX: port %u: connect failed (%d)\n", c->dport, err);
++			mux_send_rst(c->dport, c->hport, c->host_next);
++		}
++		if (so != NULL) {
++			sock_close(so);
++		}
++		lck_mtx_lock(mux_lck);
++		c->used = false;
++		lck_mtx_unlock(mux_lck);
++		return;
++	}
++	c->so = so;
++	c->open = true;
++	ms.conns++;
++	lck_mtx_unlock(mux_lck);
++	if (ms.conns <= 40) {
++		printf("SWEET MUX: connection %u to port %u\n", ms.conns, c->dport);
++	}
++	(void)mux_send_tcp(c, TH_SYN | TH_ACK, NULL, 0);
++	c->my_seq++;
++
++	for (;;) {
++		/* stay inside the host's window */
++		lck_mtx_lock(mux_lck);
++		for (int i = 0; i < 100 && !mux_conn_dead(c) &&
++		    (uint32_t)(c->my_seq - c->host_acked) + MUX_DATA_MAX > c->host_win; i++) {
++			uint64_t dl;
++			clock_interval_to_deadline(20, NSEC_PER_MSEC, &dl);
++			(void)lck_mtx_sleep_deadline(mux_lck, LCK_SLEEP_DEFAULT, &c->host_acked, THREAD_UNINT, dl);
++		}
++		bool stop = mux_conn_dead(c);
++		lck_mtx_unlock(mux_lck);
++		if (stop) {
++			break;
++		}
++		struct iovec iov = { .iov_base = c->buf, .iov_len = sizeof(c->buf) };
++		struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
++		size_t got = 0;
++		err = sock_receive(so, &msg, 0, &got);
++		if (err != 0 || got == 0) {
++			break;
++		}
++		lck_mtx_lock(mux_lck);
++		stop = mux_conn_dead(c);
++		lck_mtx_unlock(mux_lck);
++		if (stop || mux_send_tcp(c, TH_ACK, c->buf, (uint32_t)got) != 0) {
++			break;
++		}
++		c->my_seq += (uint32_t)got;
++	}
++	lck_mtx_lock(mux_lck);
++	bool tell = !mux_conn_dead(c);
++	c->open = false;
++	while (c->busy) {
++		(void)lck_mtx_sleep(mux_lck, LCK_SLEEP_DEFAULT, &c->busy, THREAD_UNINT);
++	}
++	c->so = NULL;
++	lck_mtx_unlock(mux_lck);
++	if (tell) {
++		(void)mux_send_tcp(c, TH_RST | TH_ACK, NULL, 0);
++	}
++	sock_close(so);
++	lck_mtx_lock(mux_lck);
++	c->used = false;
++	lck_mtx_unlock(mux_lck);
++}
++
++static struct mconn *
++mux_find(uint16_t hport, uint16_t dport)
++{
++	for (int i = 0; i < MUX_NCONN; i++) {
++		struct mconn *c = &mux_conns[i];
++		if (c->used && !mux_conn_dead(c) && c->hport == hport && c->dport == dport) {
++			return c;
++		}
++	}
++	return NULL;
++}
++
++/* End one connection from the host's side. mux_lck held. */
++static void
++mux_kill_locked(struct mconn *c)
++{
++	c->host_closed = true;
++	if (c->so != NULL) {
++		sock_shutdown(c->so, SHUT_RDWR);
++	}
++	wakeup(&c->host_acked);
++}
++
++static void
++mux_tcp(const uint8_t *p, uint32_t len, uint32_t hl)
++{
++	if (len < hl + 20) {
++		ms.bad++;
++		return;
++	}
++	const uint8_t *th = p + hl;
++	uint16_t hport = be16(th), dport = be16(th + 2);
++	uint32_t seq = be32(th + 4), ack = be32(th + 8);
++	uint8_t flags = th[13];
++	uint32_t win = (uint32_t)be16(th + 14) << 8;
++	uint32_t doff = (uint32_t)(th[12] >> 4) * 4;
++	if (doff < 20 || hl + doff > len) {
++		ms.bad++;
++		return;
++	}
++	const uint8_t *data = th + doff;
++	uint32_t dlen = len - hl - doff;
++
++	static uint32_t logs;
++	if ((flags & (TH_SYN | TH_RST)) && logs++ < 100) {
++		printf("SWEET MUX: %s host port %u -> port %u (seq %u ack %u win %u)\n", (flags & TH_SYN) ? "SYN" : "RST",
++		    hport, dport, seq, ack, win);
++	}
++	lck_mtx_lock(mux_lck);
++	struct mconn *c = mux_find(hport, dport);
++	if (flags & TH_RST) {
++		if (c != NULL) {
++			mux_kill_locked(c);
++		}
++		lck_mtx_unlock(mux_lck);
++		return;
++	}
++	if (flags & TH_SYN) {
++		if (c != NULL) {
++			lck_mtx_unlock(mux_lck);
++			return;         /* a repeated SYN */
++		}
++		for (int i = 0; i < MUX_NCONN && c == NULL; i++) {
++			if (!mux_conns[i].used) {
++				c = &mux_conns[i];
++			}
++		}
++		if (c == NULL) {
++			lck_mtx_unlock(mux_lck);
++			mux_send_rst(dport, hport, seq + 1);
++			return;
++		}
++		c->used = true;
++		c->open = false;
++		c->host_closed = false;
++		c->gen = mux_link_gen;
++		c->hport = hport;
++		c->dport = dport;
++		c->so = NULL;
++		c->busy = 0;
++		c->my_seq = 0;
++		c->host_acked = 1;
++		c->host_win = win ? win : 0x10000;
++		c->host_next = seq + 1;
++		ms.last_dport = dport;
++		lck_mtx_unlock(mux_lck);
++		thread_t t;
++		if (kernel_thread_start(mux_conn_thread, c, &t) == KERN_SUCCESS) {
++			thread_deallocate(t);
++		} else {
++			lck_mtx_lock(mux_lck);
++			c->used = false;
++			lck_mtx_unlock(mux_lck);
++			mux_send_rst(dport, hport, seq + 1);
++		}
++		return;
++	}
++	if (c == NULL) {
++		lck_mtx_unlock(mux_lck);
++		if (dlen) {
++			mux_send_rst(dport, hport, seq + dlen);
++		}
++		return;
++	}
++	if (flags & TH_ACK) {
++		c->host_acked = ack;
++		c->host_win = win;
++		wakeup(&c->host_acked);
++	}
++	if (dlen == 0 || !c->open || c->so == NULL) {
++		lck_mtx_unlock(mux_lck);
++		return;
++	}
++	if (seq != c->host_next) {
++		printf("SWEET MUX: port %u: seq %u, expected %u\n", c->dport, seq, c->host_next);
++	}
++	c->busy++;
++	socket_t so = c->so;
++	lck_mtx_unlock(mux_lck);
++
++	size_t sent = 0;
++	errno_t err = 0;
++	while (err == 0 && sent < dlen) {
++		size_t n = 0;
++		struct iovec iov = { .iov_base = (void *)(uintptr_t)(data + sent), .iov_len = dlen - sent };
++		struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
++		err = sock_send(so, &msg, 0, &n);
++		if (n == 0 && err == 0) {
++			err = EIO;
++		}
++		sent += n;
++	}
++
++	lck_mtx_lock(mux_lck);
++	c->host_next = seq + dlen;
++	if (err != 0) {
++		sock_shutdown(so, SHUT_RDWR);
++	}
++	c->busy--;
++	if (c->busy == 0) {
++		wakeup(&c->busy);
++	}
++	bool open = c->open && !mux_conn_dead(c);
++	lck_mtx_unlock(mux_lck);
++	if (err == 0 && open) {
++		(void)mux_send_tcp(c, TH_ACK, NULL, 0);
++	}
++}
++
++static void
++mux_packet(const uint8_t *p, uint32_t len)
++{
++	uint32_t proto = be32(p);
++	uint32_t hl = mux_version >= 2 ? 16 : 8;
++
++	ms.packets_in++;
++	if (ms.packets_in <= 40) {
++		printf("SWEET MUX: in #%llu: protocol %u, %u bytes, header %u (%08x %08x %08x %08x)\n", ms.packets_in, proto, len,
++		    mux_version >= 2 ? 16 : 8, be32(p), len >= 8 ? be32(p + 4) : 0, len >= 12 ? be32(p + 8) : 0,
++		    len >= 16 ? be32(p + 12) : 0);
++	}
++	if (proto == MUX_PROTO_VERSION) {
++		hl = 8;                 /* the host sends it before the exchange */
++	}
++	if (hl == 16 && len >= 16) {
++		mux_rx_seq = be16(p + 12);
++	}
++	switch (proto) {
++	case MUX_PROTO_VERSION: {
++		uint32_t major = len >= 12 ? be32(p + 8) : 0;
++		/*
++		 * The host's own version: Windows' Apple Mobile Device Service asks for 1 (8-byte headers, no
++		 * sequence numbers) and keeps asking if the answer is 2; libimobiledevice's usbmuxd asks for 2.
++		 */
++		int ver = major == 1 ? 1 : 2;
++		uint8_t v[12];
++		put32(v, (uint32_t)ver);
++		put32(v + 4, 0);
++		put32(v + 8, 0);
++		/* a new host session: the connections of the old one are gone */
++		lck_mtx_lock(mux_lck);
++		for (int i = 0; i < MUX_NCONN; i++) {
++			if (mux_conns[i].used && !mux_conns[i].host_closed) {
++				mux_kill_locked(&mux_conns[i]);
++			}
++		}
++		lck_mtx_unlock(mux_lck);
++		mux_version = 0;        /* the answer goes with the 8-byte header too */
++		(void)mux_send(MUX_PROTO_VERSION, v, sizeof(v), 0, 0, 0, 0, 0, NULL, 0);
++		mux_version = ver;
++		mux_tx_seq = 0;
++		mux_rx_seq = 0xffff;
++		ms.versions++;
++		printf("SWEET MUX: version exchange (host %u.%u, %u bytes): protocol %d\n", major, len >= 16 ? be32(p + 12) : 0, len, ver);
++		break;
++	}
++	case MUX_PROTO_SETUP:
++		break;
++	case MUX_PROTO_TCP:
++		mux_tcp(p, len, hl);
++		break;
++	default:
++		ms.bad++;
++		printf("SWEET MUX: packet of protocol %u, %u bytes\n", proto, len);
++		break;
++	}
++}
++
++static void
++mux_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	uint32_t gen = 0;
++	for (;;) {
++		uint32_t plen = 0;
++		bool reset = false, lost = false;
++
++		lck_mtx_lock(mux_lck);
++		for (;;) {
++			if (gen != mux_link_gen) {
++				reset = true;
++				break;
++			}
++			if (ring_len >= 8) {
++				uint8_t h[8];
++				for (int i = 0; i < 8; i++) {
++					h[i] = mux_ring[(ring_head + i) % MUX_RING];
++				}
++				plen = be32(h + 4);
++				if (plen < 8 || plen > MUX_PKT_MAX) {
++					lost = true;
++					printf("SWEET MUX: bad packet length %u (protocol %u): stream dropped\n", plen, be32(h));
++					break;
++				}
++				if (ring_len >= plen) {
++					break;
++				}
++			}
++			(void)lck_mtx_sleep(mux_lck, LCK_SLEEP_DEFAULT, &ring_len, THREAD_UNINT);
++		}
++		if (reset || lost) {
++			/* link reset (or lost framing): forget the stream and the connections */
++			if (reset) {
++				gen = mux_link_gen;
++			} else {
++				ms.bad++;
++			}
++			ring_head = 0;
++			ring_len = 0;
++			mux_version = 0;
++			for (int i = 0; i < MUX_NCONN; i++) {
++				if (mux_conns[i].used && !mux_conns[i].host_closed) {
++					mux_kill_locked(&mux_conns[i]);
++				}
++			}
++			bool more = ring_wants_more;
++			ring_wants_more = false;
++			lck_mtx_unlock(mux_lck);
++			if (more) {
++				sweet_usb_mux_rx_more();
++			}
++			continue;
++		}
++		uint32_t first = MIN(plen, MUX_RING - ring_head);
++		memcpy(mux_pkt, mux_ring + ring_head, first);
++		if (first < plen) {
++			memcpy(mux_pkt + first, mux_ring, plen - first);
++		}
++		ring_head = (ring_head + plen) % MUX_RING;
++		ring_len -= plen;
++		bool more = ring_wants_more && MUX_RING - ring_len >= MUX_RX_CHUNK;
++		if (more) {
++			ring_wants_more = false;
++		}
++		lck_mtx_unlock(mux_lck);
++		if (more) {
++			sweet_usb_mux_rx_more();
++		}
++		mux_packet(mux_pkt, plen);
++	}
++}
++
++/* From sweet_usb.c's thread: bytes from the host. Returns 1 if another MUX_RX_CHUNK fits. */
++int
++sweet_mux_rx(const uint8_t *p, uint32_t len)
++{
++	int room;
++	if (mux_lck == NULL) {
++		return 1;
++	}
++	lck_mtx_lock(mux_lck);
++	uint32_t free_ = MUX_RING - ring_len;
++	if (len > free_) {
++		len = free_;            /* cannot happen: RX is only armed with a chunk free */
++		ms.bad++;
++	}
++	uint32_t tail = (ring_head + ring_len) % MUX_RING;
++	uint32_t first = MIN(len, MUX_RING - tail);
++	memcpy(mux_ring + tail, p, first);
++	if (first < len) {
++		memcpy(mux_ring, p + first, len - first);
++	}
++	ring_len += len;
++	ms.rx_bytes += len;
++	room = MUX_RING - ring_len >= MUX_RX_CHUNK;
++	if (!room) {
++		ring_wants_more = true;
++	}
++	wakeup(&ring_len);
++	lck_mtx_unlock(mux_lck);
++	return room;
++}
++
++/* The mux interface was configured (1) or the link went away (0): a new stream either way. */
++void
++sweet_mux_link(int up)
++{
++	if (mux_lck == NULL) {
++		return;
++	}
++	lck_mtx_lock(mux_lck);
++	if (mux_link || up) {
++		if (!up) {
++			ms.resets++;
++		}
++		mux_link = up;
++		mux_link_gen++;
++		wakeup(&ring_len);
++	}
++	lck_mtx_unlock(mux_lck);
++}
++
++int
++sweet_mux_ready(void)
++{
++	return mux_version >= 1;
++}
++
++static int
++sysctl_sweet_mux_stats SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	char buf[400];
++	int open = 0;
++	for (int i = 0; i < MUX_NCONN; i++) {
++		open += mux_conns[i].used;
++	}
++	snprintf(buf, sizeof(buf), "version %d, link %d (gen %u); in %llu packets %llu bytes, out %llu packets %llu bytes "
++	    "(send errors %u); version exchanges %u, connections %u (failed %u, open %d, last port %u), resets %u, bad %u, ring %u",
++	    mux_version, mux_link, mux_link_gen, ms.packets_in, ms.rx_bytes, ms.packets_out, ms.tx_bytes, ms.send_err,
++	    ms.versions, ms.conns, ms.conn_fail, open, ms.last_dport, ms.resets, ms.bad, ring_len);
++	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
++}
++SYSCTL_PROC(_kern, OID_AUTO, sweet_mux_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_sweet_mux_stats, "A", "usbmux (device side) state");
++
++void
++sweet_mux_init(void)
++{
++	thread_t t;
++	if (mux_lck != NULL) {
++		return;
++	}
++	mux_grp = lck_grp_alloc_init("sweet_mux", LCK_GRP_ATTR_NULL);
++	mux_lck = lck_mtx_alloc_init(mux_grp, LCK_ATTR_NULL);
++	mux_tx_lck = lck_mtx_alloc_init(mux_grp, LCK_ATTR_NULL);
++	if (kernel_thread_start(mux_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */

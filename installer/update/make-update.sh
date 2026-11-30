@@ -74,6 +74,8 @@ bld=$(sed -n 's/^BUILD=\([^ ]*\).*/\1/p' $old 2>/dev/null | head -1)
 sed "s/@VERSION@/${ver:-16.7.16}/; s/@BUILD@/${bld:-20H392}/" $D/root/redwood/bin/sapphire-firstboot.sh.in > $D/root/redwood/bin/sapphire-firstboot.sh
 rm $D/root/redwood/bin/sapphire-firstboot.sh.in
 chmod 755 $D/root/redwood/bin/*
+# 0.1.8-1: an app's executable as well (Huella went out 644 in 0.1.8: it could not be launched)
+for a in $D/root/Applications/*.app; do n=${a##*/}; [ -f "$a/${n%.app}" ] && chmod 755 "$a/${n%.app}"; done
 chown -R 0:0 $D/root
 # an app replaced as a whole (its old files must not linger)
 for a in $D/root/Applications/*.app; do
