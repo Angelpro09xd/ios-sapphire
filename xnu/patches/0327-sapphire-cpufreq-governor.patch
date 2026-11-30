@@ -1,0 +1,382 @@
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -4,14 +4,41 @@
+  * layout): LUT at +0x110, 32-byte rows, PERF_STATE at +0x920.
+  * sapphire 0216: the Silver cluster too (freq-domain0 at 0xf521000), now
+  * that a 4 KiB-page kernel runs it as the E cluster.
+- * Nothing scales it down again: there is no XNU cpufreq driver yet.
++ *
++ * sapphire 03xx (DRAFT): a governor. Boot still puts both clusters at the
++ * top (as before); then, with sweetcpugov=1 (or sysctl kern.sweet_cpugov=1),
++ * a kernel thread samples every CPU's idle time every 20 ms (Recount's
++ * per-processor idle clock, osfmk/kern/recount.c sweet_cpu_idle_sample) and
++ * picks each cluster's PERF_STATE from its busiest CPU:
++ *   - busiest CPU >= jump_pct (90) busy: straight to the cap (the demand is
++ *     unknown when a CPU is saturated; ramp up fast);
++ *   - else demand = f_now * busy / up_pct (80): the lowest LUT frequency that
++ *     would run the busiest CPU at up_pct;
++ *   - demand only falls by 1/decay (16) of itself per sample (~220 ms
++ *     half-life at 20 ms): ramp down slowly.
++ * Modes: 0 top state (the old behaviour), 1 governor, 2 fixed at the cap
++ * (with kern.sweet_cpugov_*_cap: a pinned frequency, for measurements).
++ * Floors and caps are LUT rows (0 = lowest) of the table this file parsed:
++ * kern.sweet_cpugov_{gold,silver}_{floor,cap}, boot-args sweetcpugov_gfloor,
++ * _gcap, _sfloor, _scap. kern.sweet_cpugov_state: rows, MHz, busy.
++ * Only this thread writes PERF_STATE after boot. The hardware (OSM/EPSS
++ * firmware) does the PLL and voltage sequencing for any vote, from any CPU
++ * (Linux votes from the scheduler's fast_switch path on whichever CPU runs it).
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#include <sys/sysctl.h>
+ #include <machine/machine_routines.h>
++#include <kern/thread.h>
++#include <machine/cpu_number.h>
++#include <kern/sched_prim.h>
++#include <kern/clock.h>
++#include <os/atomic_private.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++/* osfmk/kern/recount.c */
++extern int sweet_cpu_idle_sample(uint64_t *idle_mach, uint8_t *kind, int max);
+ int sweet_cpufreq_max(void);
+ 
+ #define CPUFREQ_GOLD_PA         0x0f523000u
+@@ -19,16 +46,67 @@
+ #define CPUFREQ_FREQ_LUT        0x110u
+ #define CPUFREQ_LUT_ROW         0x20u
+ #define CPUFREQ_PERF_STATE      0x920u
++/*
++ * GUESS (mainline qcom-cpufreq-hw.c, qcom_soc_data.reg_current_vote): the vote
++ * after the LMh thermal limiter, bits 9:0 in 19.2 MHz units. Read only, for
++ * kern.sweet_cpugov_state ("hw" MHz): if it reads below the chosen row, the
++ * hardware is throttling. Verify on the phone before trusting it.
++ */
++#define CPUFREQ_CURRENT_VOTE    0x704u
+ #define CPUFREQ_LUT_MAX         12
++#define SWEET_GOV_CPUS          8
++
++struct sweet_dom {
++	const char *name;
++	uint32_t pa;
++	uint8_t kind;                   /* 1 P cluster (gold), 0 E cluster (silver) */
++	vm_offset_t base;
++	uint32_t n;                     /* usable rows, ascending; 0: governor leaves this domain alone */
++	uint32_t row[CPUFREQ_LUT_MAX];  /* LUT index written to PERF_STATE */
++	uint32_t khz[CPUFREQ_LUT_MAX];
++	uint32_t cur;                   /* row last written */
++	uint32_t demandKHz;
++	uint32_t busyMax, busyAvg;      /* last sample, percent */
++	uint64_t changes;
++};
++
++static struct sweet_dom sweet_doms[2] = {
++	{ .name = "gold", .pa = CPUFREQ_GOLD_PA, .kind = 1 },
++	{ .name = "silver", .pa = CPUFREQ_SILVER_PA, .kind = 0 },
++};
++
++static uint32_t sweet_gov_mode;                 /* boot-arg sweetcpugov; DRAFT default 0 until tested */
++static uint32_t sweet_gov_period_ms = 50;       /* clamped 10..200 (0329: 50; 20 cost a core's worth of wake-ups for little) */
++static uint32_t sweet_gov_up_pct = 80;
++static uint32_t sweet_gov_jump_pct = 90;
++static uint32_t sweet_gov_decay = 16;
++static uint32_t sweet_gov_floor[2] = { 0, 0 };            /* [0] gold, [1] silver */
++static uint32_t sweet_gov_cap[2] = { 0xff, 0xff };        /* clamped to n - 1 */
++static int sweet_gov_started;
++
++static void
++sweet_dom_write(struct sweet_dom *d, uint32_t r)
++{
++	if (r == d->cur) {
++		return;
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(d->base + CPUFREQ_PERF_STATE) = d->row[r];
++	__asm__ volatile("dsb sy" ::: "memory");
++	d->cur = r;
++	d->changes++;
++}
+ 
+ static int
+-sweet_cpufreq_domain_max(uint32_t pa, const char *name)
++sweet_cpufreq_domain_max(struct sweet_dom *d)
+ {
+-	vm_offset_t b = ml_io_map(pa, 0x1000);
++	vm_offset_t b = ml_io_map(d->pa, 0x1000);
+ 	if (b == 0) {
+ 		return -1;
+ 	}
+-	uint32_t best = 0, bestKHz = 0, prevKHz = 0;
++	d->base = b;
++	uint32_t best = 0, bestKHz = 0, prevKHz = 0, n = 0;
++	bool ascending = true;
+ 	for (uint32_t i = 0; i < CPUFREQ_LUT_MAX; i++) {
+ 		uint32_t v = *(volatile uint32_t *)(b + CPUFREQ_FREQ_LUT + i * CPUFREQ_LUT_ROW);
+ 		uint32_t src = (v >> 30) & 3u, lval = v & 0xffu;
+@@ -36,20 +114,133 @@
+ 		if (i > 0 && khz == prevKHz) {
+ 			break;          /* the LUT repeats its last entry */
+ 		}
++		if (i > 0 && khz < prevKHz) {
++			ascending = false;
++		}
+ 		prevKHz = khz;
++		/*
++		 * GUESS: bits 18:16 are the core count (mainline LUT_CORE_COUNT); a row with
++		 * core count 1 (LUT_TURBO_IND) is a boost level Linux only offers as the very
++		 * last one. Kept in the table like the boot code always did (it picks the
++		 * highest row whatever its core count); logged so the LUT can be checked.
++		 */
++		printf("SWEET CPUFREQ: %s LUT[%u] = %#x: %u MHz, cores %u\n", d->name, i, v, khz / 1000,
++		    (v >> 16) & 7u);
++		if (n < CPUFREQ_LUT_MAX) {
++			d->row[n] = i;
++			d->khz[n] = khz;
++			n++;
++		}
+ 		if (khz > bestKHz) {
+ 			bestKHz = khz;
+ 			best = i;
+ 		}
+ 	}
++	/* the governor assumes rows go up in frequency; if not, it leaves this domain at the top */
++	d->n = ascending ? n : 0;
+ 	uint32_t old = *(volatile uint32_t *)(b + CPUFREQ_PERF_STATE);
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	*(volatile uint32_t *)(b + CPUFREQ_PERF_STATE) = best;
+ 	__asm__ volatile("dsb sy" ::: "memory");
+-	printf("SWEET CPUFREQ: %s perf state %u -> %u (%u MHz)\n", name, old, best, bestKHz / 1000);
++	d->cur = ascending && n ? n - 1 : 0;
++	d->demandKHz = bestKHz;
++	printf("SWEET CPUFREQ: %s perf state %u -> %u (%u MHz)%s\n", d->name, old, best, bestKHz / 1000,
++	    ascending ? "" : ", LUT not ascending: no governor");
+ 	return 0;
+ }
+ 
++static void
++sweet_gov_step(struct sweet_dom *d, uint32_t mode, uint32_t busyMax)
++{
++	if (d->n == 0) {
++		return;
++	}
++	uint32_t k = d->kind ? 0 : 1;
++	uint32_t cap = sweet_gov_cap[k] < d->n ? sweet_gov_cap[k] : d->n - 1;
++	uint32_t floor = sweet_gov_floor[k] < cap ? sweet_gov_floor[k] : cap;
++	if (mode == 0) {
++		sweet_dom_write(d, d->n - 1);   /* the old behaviour: the top row, no limits */
++		return;
++	}
++	if (mode == 2) {
++		sweet_dom_write(d, cap);
++		return;
++	}
++	uint32_t up = sweet_gov_up_pct >= 30 && sweet_gov_up_pct <= 100 ? sweet_gov_up_pct : 80;
++	uint32_t decay = sweet_gov_decay >= 2 ? sweet_gov_decay : 2;
++	if (busyMax >= sweet_gov_jump_pct) {
++		d->demandKHz = d->khz[cap];
++	} else {
++		uint32_t need = (uint32_t)((uint64_t)d->khz[d->cur] * busyMax / up);
++		uint32_t decayed = d->demandKHz - d->demandKHz / decay;
++		d->demandKHz = need > decayed ? need : decayed;
++	}
++	uint32_t want = floor;
++	while (want < cap && d->khz[want] < d->demandKHz) {
++		want++;
++	}
++	sweet_dom_write(d, want);
++}
++
++static void
++sweet_gov_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint64_t prevIdle[SWEET_GOV_CPUS], idle[SWEET_GOV_CPUS];
++	uint8_t kind[SWEET_GOV_CPUS];
++	(void)sweet_cpu_idle_sample(prevIdle, kind, SWEET_GOV_CPUS);
++	uint64_t prevT = mach_absolute_time();
++	for (;;) {
++		uint32_t mode = os_atomic_load(&sweet_gov_mode, relaxed);
++		uint32_t period = sweet_gov_period_ms;
++		if (period < 10) {
++			period = 10;
++		} else if (period > 200) {
++			period = 200;
++		}
++		if (mode != 1) {
++			period = 250;   /* nothing to follow: only apply mode/limit changes */
++		}
++		assert_wait_timeout((event_t)&sweet_gov_mode, THREAD_UNINT, period, NSEC_PER_MSEC);
++		(void)thread_block(THREAD_CONTINUE_NULL);
++
++		uint64_t now = mach_absolute_time();
++		int n = sweet_cpu_idle_sample(idle, kind, SWEET_GOV_CPUS);
++		int self = cpu_number();
++		uint64_t dt = now - prevT;
++		prevT = now;
++		uint32_t bmax[2] = { 0, 0 }, bsum[2] = { 0, 0 }, cnt[2] = { 0, 0 };
++		for (int i = 0; i < n; i++) {
++			uint64_t di = idle[i] >= prevIdle[i] ? idle[i] - prevIdle[i] : 0;
++			prevIdle[i] = idle[i];
++			if (kind[i] > 1 || dt == 0) {
++				continue;       /* no CPU here, or off line */
++			}
++			/*
++			 * The CPU running this thread: its idle stretch before this wake-up is not counted yet
++			 * when it samples itself, so it read 100% busy at a 20 ms period (one silver core
++			 * "saturated" at idle, held at its top row). Measured on the phone; skipped.
++			 */
++			if (i == self) {
++				continue;
++			}
++			if (di > dt) {
++				di = dt;        /* a racing idle exit; see sweet_cpu_idle_sample */
++			}
++			uint32_t busy = (uint32_t)((dt - di) * 100 / dt);
++			uint32_t c = kind[i] ? 0 : 1;
++			bmax[c] = busy > bmax[c] ? busy : bmax[c];
++			bsum[c] += busy;
++			cnt[c]++;
++		}
++		for (uint32_t c = 0; c < 2; c++) {
++			struct sweet_dom *d = &sweet_doms[c];
++			d->busyMax = bmax[c];
++			d->busyAvg = cnt[c] ? bsum[c] / cnt[c] : 0;
++			sweet_gov_step(d, mode, bmax[c]);
++		}
++	}
++}
++
+ int
+ sweet_cpufreq_max(void)
+ {
+@@ -58,8 +249,75 @@
+ 	if (!on) {
+ 		return 0;
+ 	}
+-	int rc = sweet_cpufreq_domain_max(CPUFREQ_GOLD_PA, "gold");
+-	(void)sweet_cpufreq_domain_max(CPUFREQ_SILVER_PA, "silver");
++	int rc = sweet_cpufreq_domain_max(&sweet_doms[0]);
++	(void)sweet_cpufreq_domain_max(&sweet_doms[1]);
++
++	if (sweet_gov_started++) {
++		return rc;
++	}
++	(void)PE_parse_boot_argn("sweetcpugov", &sweet_gov_mode, sizeof(sweet_gov_mode));
++	(void)PE_parse_boot_argn("sweetcpugov_gfloor", &sweet_gov_floor[0], sizeof(uint32_t));
++	(void)PE_parse_boot_argn("sweetcpugov_gcap", &sweet_gov_cap[0], sizeof(uint32_t));
++	(void)PE_parse_boot_argn("sweetcpugov_sfloor", &sweet_gov_floor[1], sizeof(uint32_t));
++	(void)PE_parse_boot_argn("sweetcpugov_scap", &sweet_gov_cap[1], sizeof(uint32_t));
++	(void)PE_parse_boot_argn("sweetcpugov_ms", &sweet_gov_period_ms, sizeof(uint32_t));
++	if (sweet_doms[0].n == 0 && sweet_doms[1].n == 0) {
++		return rc;
++	}
++	thread_t t = THREAD_NULL;
++	/* BASEPRI_KERNEL: above every user thread, so a saturated system still gets its ramp up */
++	if (kernel_thread_start(sweet_gov_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_set_thread_name(t, "sweet_cpugov");
++		thread_deallocate(t);
++		printf("SWEET CPUFREQ: governor thread up, mode %u (gold %u rows, silver %u rows)\n",
++		    sweet_gov_mode, sweet_doms[0].n, sweet_doms[1].n);
++	}
+ 	return rc;
+ }
++
++static int
++sysctl_sweet_cpugov SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int mode = (int)sweet_gov_mode, changed = 0;
++	int error = sysctl_io_number(req, mode, sizeof(mode), &mode, &changed);
++	if (error == 0 && changed) {
++		if (mode < 0 || mode > 2) {
++			return EINVAL;
++		}
++		os_atomic_store(&sweet_gov_mode, (uint32_t)mode, relaxed);
++		thread_wakeup((event_t)&sweet_gov_mode);
++	}
++	return error;
++}
++SYSCTL_PROC(_kern, OID_AUTO, sweet_cpugov, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
++    sysctl_sweet_cpugov, "I", "sapphire cpufreq: 0 top state, 1 governor, 2 fixed at the caps");
++SYSCTL_UINT(_kern, OID_AUTO, sweet_cpugov_gold_floor, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_gov_floor[0], 0, "");
++SYSCTL_UINT(_kern, OID_AUTO, sweet_cpugov_gold_cap, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_gov_cap[0], 0, "");
++SYSCTL_UINT(_kern, OID_AUTO, sweet_cpugov_silver_floor, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_gov_floor[1], 0, "");
++SYSCTL_UINT(_kern, OID_AUTO, sweet_cpugov_silver_cap, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_gov_cap[1], 0, "");
++SYSCTL_UINT(_kern, OID_AUTO, sweet_cpugov_period_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_gov_period_ms, 0, "");
++SYSCTL_UINT(_kern, OID_AUTO, sweet_cpugov_up_pct, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_gov_up_pct, 0, "");
++SYSCTL_UINT(_kern, OID_AUTO, sweet_cpugov_jump_pct, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_gov_jump_pct, 0, "");
++SYSCTL_UINT(_kern, OID_AUTO, sweet_cpugov_decay, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_gov_decay, 0, "");
++
++static int
++sysctl_sweet_cpugov_state SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	char buf[256];
++	int len = snprintf(buf, sizeof(buf), "mode %u", sweet_gov_mode);
++	for (uint32_t c = 0; c < 2 && len < (int)sizeof(buf); c++) {
++		struct sweet_dom *d = &sweet_doms[c];
++		uint32_t cur = d->cur < CPUFREQ_LUT_MAX ? d->cur : 0;
++		uint32_t hw = d->base ? (*(volatile uint32_t *)(d->base + CPUFREQ_CURRENT_VOTE) & 0x3ffu) * 192u / 10u : 0;
++		len += snprintf(buf + len, sizeof(buf) - len,
++		    "; %s row %u/%u %u MHz (hw %u MHz) busy max %u%% avg %u%% demand %u MHz changes %llu",
++		    d->name, cur, d->n ? d->n - 1 : 0, d->khz[cur] / 1000, hw, d->busyMax, d->busyAvg,
++		    d->demandKHz / 1000, d->changes);
++	}
++	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
++}
++SYSCTL_PROC(_kern, OID_AUTO, sweet_cpugov_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
++    sysctl_sweet_cpugov_state, "A", "sapphire cpufreq: rows, MHz, busy per cluster");
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+--- a/osfmk/kern/recount.c
++++ b/osfmk/kern/recount.c
+@@ -987,6 +987,50 @@
+ 	*idle_time_out = idle_time;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * sapphire (DRAFT): per-CPU idle time for the cpufreq governor in bsd/dev/sweet_cpufreq.c: the
++ * number processor_cpu_load_info() reports (processor_idle() stamps the start of an idle stretch
++ * with RCT_PR_IDLING, recount_processor_run() adds the stretch on the way out), without summing
++ * the usage tracks. Lock-free: a read that races an idle exit can count one stretch twice or miss
++ * it for one sample; the caller clamps each delta to its interval. kind[i]: 1 P cluster (gold),
++ * 0 E cluster (silver), 0xff no CPU there or off line. Returns how many entries were filled.
++ */
++int sweet_cpu_idle_sample(uint64_t *idle_mach, uint8_t *kind, int max);
++int
++sweet_cpu_idle_sample(uint64_t *idle_mach, uint8_t *kind, int max)
++{
++	int n = 0;
++	for (int cpu = 0; cpu < max && cpu < MAX_SCHED_CPUS; cpu++) {
++		processor_t p = processor_array[cpu];
++		idle_mach[cpu] = 0;
++		kind[cpu] = 0xff;
++		n = cpu + 1;
++		if (p == PROCESSOR_NULL || p->state == PROCESSOR_OFF_LINE) {
++			continue;
++		}
++		struct recount_processor *pr = &p->pr_recount;
++		uint64_t stamp = 0, idle = 0;
++		for (int tries = 0; tries < 3; tries++) {
++			stamp = os_atomic_load_wide(&pr->rpr_state_last_abs_time, acquire);
++			idle = *(volatile uint64_t *)&pr->rpr_idle_time_mach;
++			if (os_atomic_load_wide(&pr->rpr_state_last_abs_time, acquire) == stamp) {
++				break;
++			}
++		}
++		if ((stamp & RCT_PR_IDLING) == RCT_PR_IDLING) {
++			uint64_t now = mach_absolute_time(), since = _state_time(stamp);
++			if (now > since) {
++				idle += now - since;
++			}
++		}
++		idle_mach[cpu] = idle;
++		kind[cpu] = p->processor_set->pset_type == CLUSTER_TYPE_P ? 1 : 0;
++	}
++	return n;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
++
+ bool
+ recount_task_thread_perf_level_usage(struct task *task, uint64_t tid,
+     struct recount_usage *usage_levels)

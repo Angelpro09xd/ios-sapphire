@@ -34,7 +34,8 @@
 #include "sns_wire.h"
 
 #define DIR_BASE        "/var/root/sensors"
-#define FILES_DIR       DIR_BASE "/files"
+/* 0.1.9: where the release puts them (sensload uses the same tree); was DIR_BASE "/files", never filled */
+#define FILES_DIR       "/var/root/sensfiles"
 #define LOG_PATH        DIR_BASE "/sensord.log"
 #define LOG_OLD         DIR_BASE "/sensord.log.1"
 #define LOG_MAX         (256 * 1024)
@@ -322,6 +323,10 @@ static void
 push(int kind, int32_t a, int32_t b, int32_t c, int32_t d)
 {
 	int32_t rec[5] = { kind, a, b, c, d };
+	/* 0.1.9 (kernel 0330): only accel, gyro and orientation are published; compass, proximity and ALS records would only fail */
+	if (kind == K_COMPASS || kind == K_PROX || kind == K_ALS) {
+		return;
+	}
 	if (sysctlbyname("kern.sweet_sensor", NULL, NULL, rec, sizeof rec) != 0 && hid_errors++ < 5) {
 		LOG("kern.sweet_sensor (kind %d): %s", kind, strerror(errno));
 	}

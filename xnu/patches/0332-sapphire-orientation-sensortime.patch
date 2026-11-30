@@ -1,0 +1,22 @@
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -680,6 +680,19 @@
+ 		e = IOHIDEvent::orientationEvent(now, kIOHIDOrientationTypeCMUsage);
+ 		if (e != NULL) {
+ 			e->setIntegerValue(kIOHIDEventFieldOrientationDeviceOrientationUsage, v[0]);
++			/*
++			 * The AOP's sensor time: CoreLocation's sensorTimeFromHidChildEvent() reads the first child, a
++			 * vendor-defined event 0xff15/2 with an 8-byte uint64 ("length == sensorTimeSize"), and
++			 * CLOrientationNotifier drops the event unless that time is above the last one it took
++			 * ("Skipping stale orientation (%u @ %llu)", no child = 0 = always stale). mach time grows.
++			 */
++			uint64_t sensorTime = now;
++			IOHIDEvent *t = IOHIDEvent::vendorDefinedEvent(now, 0xff15, 2, 0, (UInt8 *)&sensorTime,
++			    sizeof(sensorTime));
++			if (t != NULL) {
++				e->appendChild(t);
++				t->release();
++			}
+ 		}
+ 		break;
+ 	default:

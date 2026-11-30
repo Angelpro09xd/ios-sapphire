@@ -96,6 +96,17 @@ main(int argc, char **argv)
 	if (argc == 4 && strcmp(argv[1], "tap") == 0) {
 		return drag(atof(argv[2]), atof(argv[3]), atof(argv[2]), atof(argv[3]), 60) != 0;
 	}
+	/* hold KEY MS: one key down for MS (Siri: the side button alone; never a side + volume chord -- Emergency SOS) */
+	if (argc == 4 && strcmp(argv[1], "hold") == 0) {
+		unsigned ms = (unsigned)atoi(argv[3]);
+		snprintf(what, sizeof(what), "k %d 1", atoi(argv[2]));
+		if (inject(what) != 0) {
+			return 1;
+		}
+		usleep((useconds_t)(ms > 5000 ? 5000 : ms) * 1000);
+		snprintf(what, sizeof(what), "k %d 0", atoi(argv[2]));
+		return inject(what) != 0;
+	}
 	if (argc == 3 && strcmp(argv[1], "press") == 0) {
 		snprintf(what, sizeof(what), "k %d 1", atoi(argv[2]));
 		if (inject(what) != 0) {
@@ -105,7 +116,7 @@ main(int argc, char **argv)
 		snprintf(what, sizeof(what), "k %d 0", atoi(argv[2]));
 		return inject(what) != 0;
 	}
-	fprintf(stderr, "usage: hidtouch swipe X0 Y0 X1 Y1 [MS] | tap X Y | press KEY   (fractions of the panel;\n"
+	fprintf(stderr, "usage: hidtouch swipe X0 Y0 X1 Y1 [MS] | tap X Y | press KEY | hold KEY MS   (fractions of the panel;\n"
 	    "       KEY 0 power, 1 volume up, 2 volume down, 3 home)\n");
 	return 2;
 }

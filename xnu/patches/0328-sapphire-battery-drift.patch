@@ -1,0 +1,172 @@
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -438,8 +438,49 @@
+ 	static const int64_t kCapUAh = 5020ll * 1000ll;
+ 	static bool seeded;
+ 	static int64_t chargeUAh;               /* charge left, uAh, 0..kCapUAh */
+-	static uint64_t lastAbs;
+-	static unsigned shown, fullPolls, source, stillPolls, gaps;
++	static uint64_t lastAbs, seedAbs, lastAgainstAbs;
++	static unsigned shown, fullPolls, source, stillPolls, gaps, lightPolls;
++	/*
++	 * 03xx (DRAFT, tester report: iOS 32 % where Android, booted right after, showed 43 %; see
++	 * agent-reports/governor-battery.md). The voltage side read low: a fixed 0.15 ohm under the boot's
++	 * load, a light-load pull that followed a cell still relaxing after use, and a shown percent that
++	 * could only go down while discharging, so every low estimate stuck (it tracked the minimum).
++	 * - the resistance is learnt from load steps between polls (sweetbat_rbat_mohm start value,
++	 *   sweetbat_rlearn=0: fixed);
++	 * - the light-load pull waits for 2 minutes of light load and leaves a 3-point band alone (the
++	 *   curve is ~3.4 mV per point between 3.70 and 3.86 V: a few mV of relaxation are points);
++	 * - after a voltage start, 5 minutes in which the shown percent follows the estimate both ways;
++	 *   afterwards it may still move against the current, one point a minute, when 2+ points off;
++	 * - the QG's own power-on OCV is logged, and used for the start with sweetbat_pon=1;
++	 * - sweetbat_strict=1: the 0325 rules.
++	 */
++	static unsigned rbatMohm;               /* 0: boot-args not read yet */
++	static int prevMv, prevMa, rlearn = 1, strict = 0, ponArg = 0;
++	static bool prevOk;
++	if (rbatMohm == 0) {
++		rbatMohm = 150;
++		(void)PE_parse_boot_argn("sweetbat_rbat_mohm", &rbatMohm, sizeof(rbatMohm));
++		(void)PE_parse_boot_argn("sweetbat_rlearn", &rlearn, sizeof(rlearn));
++		(void)PE_parse_boot_argn("sweetbat_strict", &strict, sizeof(strict));
++		(void)PE_parse_boot_argn("sweetbat_pon", &ponArg, sizeof(ponArg));
++		if (rbatMohm < 50 || rbatMohm > 500) {
++			rbatMohm = 150;
++		}
++	}
++	/* V = OCV + R * I (I > 0 charging): R = dV / dI across two polls 2 s apart (ohmic and the fast
++	 * part of the polarisation; the OCV does not move in 2 s). Only big steps, the right sign. */
++	if (rlearn && !strict && haveV && currentValid && prevOk) {
++		int dI = ma - prevMa, dV = (int)mv - prevMv;
++		if ((dI >= 300 || dI <= -300) && dV != 0 && ((dI > 0) == (dV > 0))) {
++			int r = dV * 1000 / dI;
++			if (r >= 50 && r <= 500) {
++				rbatMohm = (unsigned)((int)rbatMohm + (r - (int)rbatMohm) / 8);
++			}
++		}
++	}
++	prevOk = haveV && currentValid;
++	prevMv = (int)mv;
++	prevMa = ma;
+ 	static uint16_t lastRawV, lastRawI;
+ 	unsigned percent = shown != 0 ? shown : 50;
+ 	unsigned ocvPct = 0;
+@@ -447,7 +488,7 @@
+ 	fullPolls = (external && state == 5 && !(error & 2u)) ? fullPolls + 1 : 0;
+ 	full = fullPolls >= 3;
+ 	if (haveV) {
+-		ocvMv = (int)mv - (int)((int64_t)ma * 15 / 100);       /* ma > 0 charging: the voltage stands above the OCV */
++		ocvMv = (int)mv - (int)((int64_t)ma * (strict ? 150 : (int)rbatMohm) / 1000);   /* ma > 0 charging: V above the OCV */
+ 		if (ocvMv < 3000) {
+ 			ocvMv = 3000;
+ 		}
+@@ -464,14 +505,33 @@
+ 		(void)PE_parse_boot_argn("sweetbat_sdam_age", &maxAge, sizeof(maxAge));
+ 		bool useSdam = sdam && valid == 1 && magic == 0x12345678u && soc <= 100 && age >= 0 &&
+ 		    age <= (long long)maxAge;
+-		unsigned start = useSdam ? soc : ocvPct;
+-		source = useSdam ? 1 : 2;
++		/*
++		 * The QG's power-on OCV (QG_S7_PON_OCV_V/I_DATA0, 0x70/0x72): taken by the PMIC at power on,
++		 * before the boot's load. Whether a warm reset (iOS -> iOS reboot) takes it again is not known:
++		 * used only with sweetbat_pon=1 and only within -40/+80 mV of the live estimate (a stale one,
++		 * from hours ago, stands well above it). Always logged, to settle that from the testers' logs.
++		 */
++		uint16_t ponRawV = 0, ponRawI = 0;
++		int ponOcv = 0, ponMa = 0;
++		if (readWord(sid, 0x4870, &ponRawV) && ponRawV != 0 && ponRawV != 0x8000) {
++			ponOcv = (int)(((uint64_t)ponRawV * 194637u) / 1000000u);
++			if ((subtype == 3 || subtype == 4) && readWord(sid, 0x4872, &ponRawI) && ponRawI != 0x8000) {
++				int sr = (ponRawI & 0x8000u) ? (int)ponRawI - 65536 : (int)ponRawI;
++				ponMa = (int)(-((int64_t)sr * (subtype == 3 ? 152588 : 305176)) / 1000000);
++				ponOcv -= ponMa * (int)rbatMohm / 1000;
++			}
++		}
++		bool usePon = !useSdam && ponArg && ponOcv >= 3000 && ponOcv >= ocvMv - 40 && ponOcv <= ocvMv + 80;
++		unsigned start = useSdam ? soc : usePon ? estimatePercent((unsigned)ponOcv) : ocvPct;
++		source = useSdam ? 1 : usePon ? 3 : 2;
+ 		chargeUAh = kCapUAh * start / 100;
+-		lastAbs = mach_absolute_time();
++		lastAbs = seedAbs = mach_absolute_time();
+ 		IOLog("SWEET BATTERY: start at %u%% from %s; SDAM %s valid %u soc %u temp %d (0.1 C) magic %#x, age %lld s "
+-		    "(max %u, rtc %s %u); now %u mV %d mA, open circuit ~%d mV = %u%%\n", start,
+-		    useSdam ? "Android's QG (SDAM)" : "the voltage", sdam ? "read" : "unreadable", valid, soc,
+-		    (int)(int16_t)temp, magic, age, maxAge, rtc ? "at" : "unreadable", now, mv, ma, ocvMv, ocvPct);
++		    "(max %u, rtc %s %u); now %u mV %d mA (reg %#x), open circuit ~%d mV = %u%% (R %u mOhm); "
++		    "PON OCV raw %#x %d mA -> ~%d mV = %u%%\n", start,
++		    useSdam ? "Android's QG (SDAM)" : usePon ? "the power-on OCV" : "the voltage", sdam ? "read" : "unreadable",
++		    valid, soc, (int)(int16_t)temp, magic, age, maxAge, rtc ? "at" : "unreadable", now, mv, ma, vregs[which],
++		    ocvMv, ocvPct, rbatMohm, ponRawV, ponMa, ponOcv, ponOcv >= 3000 ? estimatePercent((unsigned)ponOcv) : 0);
+ 	}
+ 	if (seeded) {
+ 		uint64_t nowAbs = mach_absolute_time(), ns = 0;
+@@ -488,9 +548,20 @@
+ 		} else if (ms > 30000) {
+ 			gaps++;
+ 		}
+-		if (haveV && (!live || (ma > -150 && ma < 150))) {
+-			int64_t target = kCapUAh * ocvPct / 100;
+-			chargeUAh += (target - chargeUAh) / (live ? 900 : 30);
++		uint64_t sinceSeedNs = 0;
++		absolutetime_to_nanoseconds(nowAbs - seedAbs, &sinceSeedNs);
++		bool settling = !strict && source == 2 && sinceSeedNs < 300ull * NSEC_PER_SEC;
++		lightPolls = (live && ma > -150 && ma < 150) ? lightPolls + 1 : 0;
++		if (haveV) {
++			int64_t target = kCapUAh * ocvPct / 100, err = target - chargeUAh;
++			if (!live) {
++				chargeUAh += err / 30;                  /* no live gauge: the curve is all there is */
++			} else if (settling && ma > -400 && ma < 400) {
++				chargeUAh += err / 15;                  /* a voltage start: let the first minutes average it */
++			} else if (strict ? lightPolls >= 1 :
++			    (lightPolls >= 60 && (err > kCapUAh * 3 / 100 || err < -kCapUAh * 3 / 100))) {
++				chargeUAh += err / 900;
++			}
+ 		}
+ 		if (haveV && !external && mv < 3450 && chargeUAh > kCapUAh * 3 / 100) {
+ 			chargeUAh -= (chargeUAh - kCapUAh * 3 / 100) / 10;      /* sagging near the 3.4 V cutoff: head for 3 % */
+@@ -516,14 +587,25 @@
+ 			shown = target;
+ 		} else if (target != shown) {
+ 			bool up = target > shown;
+-			if (!live || (up && ma > 0) || (!up && ma < 0)) {
+-				shown += up ? 1 : -1;   /* at most a point a poll, and only the way the current goes */
++			unsigned gap = up ? target - shown : shown - target;
++			bool withCurrent = !live || (up && ma > 0) || (!up && ma < 0);
++			uint64_t againstNs = 0;
++			absolutetime_to_nanoseconds(nowAbs - lastAgainstAbs, &againstNs);
++			bool against = !withCurrent && !strict &&
++			    (settling || (gap >= 2 && againstNs >= 60ull * NSEC_PER_SEC));
++			if (withCurrent || against) {
++				shown += up ? 1 : -1;   /* at most a point a poll; against the current, a point a minute */
++				if (against) {
++					lastAgainstAbs = nowAbs;
++				}
+ 			}
+ 		}
+ 		percent = shown;
+ 		putNumber("SweetBatterySOCSource", source);
+ 		putNumber("SweetBatteryChargeUAh", (UInt32)chargeUAh);
+ 		putNumber("SweetBatteryOCVPercent", ocvPct);
++		putNumber("SweetBatteryRbatMohm", rbatMohm);
++		putNumber("SweetBatteryOCVmV", (UInt32)ocvMv);
+ 	}
+ 	if (!regs) {
+ 		static unsigned bad;
+@@ -554,6 +636,16 @@
+ 		IOLog("SWEET BATTERY: gauge %u%% (source %u, %lld uAh, ocv %d mV = %u%%, still %u, gaps %u); charger apsd %#x "
+ 		    "icl cfg %u mA in use %u mA, fcc %u mA, jeita %#x\n", percent, source, chargeUAh, ocvMv, ocvPct,
+ 		    stillPolls, gaps, apsd, iclCfg * 50u, iclNow * 50u, fcc * 50u, temperature);
++		/* 03xx: does the QG take rest OCVs on its own (S3 good OCV 0x74, STATUS2 0x09 bit 1 GOOD_OCV)? */
++		uint16_t goodV = 0, s2v = 0, s2i = 0;
++		uint8_t st2 = 0;
++		(void)readWord(sid, 0x4874, &goodV);
++		(void)readWord(sid, 0x4880, &s2v);
++		(void)readWord(sid, 0x4882, &s2i);
++		(void)sweet_spmi_read(sid, 0x4809, &st2);
++		IOLog("SWEET BATTERY: rbat %u mOhm, light %u polls, s3 good ocv %u mV, status2 %#x, s2 avg %u mV raw i %#x\n",
++		    rbatMohm, lightPolls, (unsigned)(((uint64_t)goodV * 194637u) / 1000000u), st2,
++		    (unsigned)(((uint64_t)s2v * 194637u) / 1000000u), s2i);
+ 	}
+ }
+ 

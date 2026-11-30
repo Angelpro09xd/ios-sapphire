@@ -1,0 +1,177 @@
+0327 (DRAFT): sapphire faster charging on a wall charger. sweetchg_fast=1 (default 0): while APSD says DCP/QC2/QC3,
+the JEITA comparators are quiet, no battery OV and the ICL is in HC mode, USBIN_CURRENT_LIMIT_CFG 0x1370 -> sweetchg_fast_icl
+(2000 mA) and FAST_CHARGE_CURRENT_CFG 0x1061 -> sweetchg_fast_fcc (2300 mA, ramped 500 mA/poll), 50 mA units, clamp
+500..3000. Otherwise (unplug, PC, warm/cool, failure, stop) the values found at first poll (<=1500 mA) go back.
+sweetchg_fast=2 also pokes AICL rerun at 0x1350 (UNVERIFIED). FV, JEITA and AICL config untouched.
+
+--- a/iokit/Kernel/arm/SweetBattery.cpp	2026-11-14 00:08:32.519467758 +0100
++++ b/iokit/Kernel/arm/SweetBattery.cpp	2026-11-14 00:08:32.521113374 +0100
+@@ -36,6 +36,11 @@
+ 	bool fTimerAdded, fRunning, fReal;
+ 	unsigned fSid;          /* the PMIC with the charger and the gauge: 0 PM6150 (sweet), 2 PM7250B (sapphire) */
+ 	bool fChargerAuto;      /* 0242: keep the charger's input limit in HW auto mode (sweetchg_auto=0: off) */
++	/* 0327 (draft): faster charging on a wall charger; sweetchg_fast (0 off, 1 on, 2 on + AICL rerun) */
++	unsigned fFast;
++	bool fFastSaved, fFastActive;
++	uint8_t fFastIcl0, fFastFcc0;   /* 0x1370 / 0x1061 as found (50 mA units), put back when not boosting */
++	unsigned fFastIclMa, fFastFccMa;
+ 	int fLastMode;
+ 	void putNumber(const char *key, UInt32 value);
+ 	void putBool(const char *key, bool value);
+@@ -43,6 +48,8 @@
+ 	    bool capable, bool charging, bool full, bool measured, bool currentValid);
+ 	void poll(void);
+ 	bool pollTopaz(void);
++	void fastCharge(unsigned sid);
++	void fastRestore(unsigned sid, const char *why);
+ 	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
+ 	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
+ 	static bool readWord(unsigned sid, unsigned address, uint16_t *value);
+@@ -379,6 +386,9 @@
+ 	    !sweet_spmi_read(sid, 0x1006, &charger) &&
+ 	    !sweet_spmi_read(sid, 0x1007, &error) &&
+ 	    !sweet_spmi_read(sid, 0x100d, &temperature);
++	if (sid == 2 && regs && fFast) {
++		fastCharge(sid);
++	}
+ 	/*
+ 	 * 0208: LAST_ADC_V (0xc0) stays 0 until Linux's QG driver sets the gauge going. Then, in this
+ 	 * order: the S2 average (0x80), the newest FIFO sample (0x90), the OCV taken at power on (0x70).
+@@ -557,6 +567,115 @@
+ 	}
+ }
+ 
++/*
++ * 0327 (draft, sweetchg_fast=1): faster charging on a wall charger. Today the PM7250B's buck charges at
++ * USBIN_CURRENT_LIMIT_CFG 0x1370 = 1500 mA in and FAST_CHARGE_CURRENT_CFG 0x1061 = 1500 mA out on any
++ * source (testers, official 33 W charger: +3 % in 10 min, Android +20 %). Here, only while ALL hold:
++ *  - USBIN present (USB_INT_RT_STS 0x1310 bit 4), APSD done (APSD_STATUS 0x1307 bit 0) and APSD_RESULT
++ *    0x1308 says DCP (bit 3), QC2 (bit 5) or QC3 (bit 6) and NOT SDP/OCP/CDP/float (bits 0/1/2/4);
++ *  - the charger's JEITA comparators show nothing (BATTERY_CHARGER_STATUS_7 0x100d bits 5:0 all 0: no
++ *    soft warm/cool, no hard hot/cold, no AFP), i.e. the cell is inside the HW soft window (~10-40 C,
++ *    estimated from the thresholds read at 0x1094-0x109b; see the report);
++ *  - no battery over-voltage (BATTERY_CHARGER_STATUS_2 0x1007 bit 1);
++ *  - the input limit follows 0x1370 (USBIN_ICL_OPTIONS 0x1366 bit 0, USBIN_MODE_CHG: HC mode, 0242);
++ * the input limit goes to sweetchg_fast_icl (2000 mA) and the charge current to sweetchg_fast_fcc
++ * (2300 mA: the guanyu-5000mAh profile's limit at 5-10 C and 48-56 C, so still inside the profile if
++ * the HW soft window is 5 C wider than estimated). Both in 50 mA steps (Linux smb5 pm8150b/pm7250b
++ * params), clamped to 500..3000 mA. FCC goes up at most 500 mA a poll (Linux steps it too), down at
++ * once. The float voltage (0x1070) and the JEITA/AICL settings are NOT touched: AICL still backs the
++ * input off when VBUS sags, the HW JEITA hard limits still stop the charge. When any condition goes
++ * away (unplug, PC port, warm/cool, error) the values found at the first poll go back (never above
++ * 1500 mA: a warm reboot may have left ours behind). Off by default until checked on the dev phone.
++ */
++void
++SweetBattery::fastRestore(unsigned sid, const char *why)
++{
++	if (!fFastActive) {
++		return;
++	}
++	int r1 = sweet_spmi_write(sid, 0x1370, fFastIcl0);
++	int r2 = sweet_spmi_write(sid, 0x1061, fFastFcc0);
++	uint8_t icl = 0, fcc = 0;
++	(void)sweet_spmi_read(sid, 0x1370, &icl);
++	(void)sweet_spmi_read(sid, 0x1061, &fcc);
++	IOLog("SWEET BATTERY: fast charge off (%s): icl %u mA, fcc %u mA (%d %d)\n", why, icl * 50u, fcc * 50u, r1, r2);
++	if (r1 == 0 && r2 == 0 && icl == fFastIcl0 && fcc == fFastFcc0) {
++		fFastActive = false;
++	} else {
++		fFast = 0;      /* could not put it back: stop touching it; a replug/reboot resets the source */
++	}
++}
++
++void
++SweetBattery::fastCharge(unsigned sid)
++{
++	uint8_t usb = 0, apsdSt = 0, apsd = 0, jeita = 0, err = 0, iclOpt = 0, icl = 0, fcc = 0;
++	bool ok = !sweet_spmi_read(sid, 0x1310, &usb) && !sweet_spmi_read(sid, 0x1307, &apsdSt) &&
++	    !sweet_spmi_read(sid, 0x1308, &apsd) && !sweet_spmi_read(sid, 0x100d, &jeita) &&
++	    !sweet_spmi_read(sid, 0x1007, &err) && !sweet_spmi_read(sid, 0x1366, &iclOpt) &&
++	    !sweet_spmi_read(sid, 0x1370, &icl) && !sweet_spmi_read(sid, 0x1061, &fcc);
++	if (!ok) {
++		return;         /* unreadable this poll: change nothing */
++	}
++	if (!fFastSaved) {
++		fFastSaved = true;
++		fFastIcl0 = (icl >= 10 && icl <= 30) ? icl : 30;       /* 500..1500 mA, else 1500 */
++		fFastFcc0 = (fcc >= 10 && fcc <= 30) ? fcc : 30;
++		fFastActive = icl > 30 || fcc > 30;     /* left raised by an earlier boot: put 1500 back unless boosting */
++		uint8_t fv = 0, jcfg = 0, ovr = 0, opt1 = 0, allow = 0, aicl = 0, iclMax = 0, aiclSt = 0;
++		(void)sweet_spmi_read(sid, 0x1070, &fv);
++		(void)sweet_spmi_read(sid, 0x1090, &jcfg);
++		(void)sweet_spmi_read(sid, 0x1342, &ovr);
++		(void)sweet_spmi_read(sid, 0x1362, &opt1);
++		(void)sweet_spmi_read(sid, 0x1360, &allow);
++		(void)sweet_spmi_read(sid, 0x1380, &aicl);
++		(void)sweet_spmi_read(sid, 0x1106, &iclMax);
++		(void)sweet_spmi_read(sid, 0x110a, &aiclSt);
++		IOLog("SWEET BATTERY: fast charge armed: icl %u mA fcc %u mA found (restore %u/%u), want %u/%u mA; "
++		    "fv %#x jeita_en %#x icl_override %#x usbin_opt1 %#x adapter_allow %#x aicl_opt %#x icl_max %#x aicl_sts %#x\n",
++		    icl * 50u, fcc * 50u, fFastIcl0 * 50u, fFastFcc0 * 50u, fFastIclMa, fFastFccMa,
++		    fv, jcfg, ovr, opt1, allow, aicl, iclMax, aiclSt);
++	}
++	const uint8_t kWall = (1u << 3) | (1u << 5) | (1u << 6);       /* DCP, QC2, QC3 */
++	const uint8_t kOther = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 4);  /* SDP, OCP, CDP, float */
++	bool plugged = (usb & 0x10u) != 0;
++	bool wall = plugged && (apsdSt & 1u) && (apsd & kWall) && !(apsd & kOther);
++	bool cool = (jeita & 0x3fu) == 0;
++	bool want = wall && cool && !(err & 2u) && (iclOpt & 1u);
++	if (!want) {
++		fastRestore(sid, !plugged ? "unplugged" : !wall ? "not a wall charger" : !cool ? "battery warm/cool" :
++		    (err & 2u) ? "battery over-voltage" : "input limit not in HC mode");
++		return;
++	}
++	uint8_t iclT = (uint8_t)(fFastIclMa / 50u), fccT = (uint8_t)(fFastFccMa / 50u);
++	if (fcc < fccT && fccT - fcc > 10) {
++		fccT = (uint8_t)(fcc + 10);     /* up 500 mA a poll at most */
++	}
++	if (icl == iclT && fcc == fccT) {
++		return;
++	}
++	if (!fFastActive) {
++		IOLog("SWEET BATTERY: fast charge on: apsd %#x jeita %#x, icl %u -> %u mA, fcc %u -> %u mA (target %u)\n",
++		    apsd, jeita, icl * 50u, iclT * 50u, fcc * 50u, fccT * 50u, fFastFccMa);
++	}
++	fFastActive = true;     /* from here on, a failure or any condition gone puts the found values back */
++	int r1 = icl == iclT ? 0 : sweet_spmi_write(sid, 0x1370, iclT);
++	int r2 = fcc == fccT ? 0 : sweet_spmi_write(sid, 0x1061, fccT);
++	uint8_t iclNow = 0, fccNow = 0;
++	(void)sweet_spmi_read(sid, 0x1370, &iclNow);
++	(void)sweet_spmi_read(sid, 0x1061, &fccNow);
++	if (r1 != 0 || r2 != 0 || iclNow != iclT || fccNow != fccT) {
++		IOLog("SWEET BATTERY: fast charge write failed (%d %d, icl %#x fcc %#x): giving up\n", r1, r2, iclNow, fccNow);
++		fastRestore(sid, "write failed");
++		fFast = 0;
++		return;
++	}
++	if (fFast == 2 && icl != iclT) {
++		/* AICL_CMD (0x1350?) RERUN_AICL bit 0: let AICL climb to the new limit now (UNVERIFIED address) */
++		(void)sweet_spmi_write(sid, 0x1350, 0x01);
++	}
++}
++
+ void
+ SweetBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+@@ -582,6 +701,13 @@
+ 	int chgAuto = 1;
+ 	(void)PE_parse_boot_argn("sweetchg_auto", &chgAuto, sizeof(chgAuto));
+ 	fChargerAuto = chgAuto != 0;
++	unsigned fast = 0, fastIcl = 2000, fastFcc = 2300;     /* 0327 draft: off until checked on the dev phone */
++	(void)PE_parse_boot_argn("sweetchg_fast", &fast, sizeof(fast));
++	(void)PE_parse_boot_argn("sweetchg_fast_icl", &fastIcl, sizeof(fastIcl));
++	(void)PE_parse_boot_argn("sweetchg_fast_fcc", &fastFcc, sizeof(fastFcc));
++	fFast = sid == 2 && fast <= 2 ? fast : 0;
++	fFastIclMa = fastIcl < 500 ? 500 : fastIcl > 3000 ? 3000 : fastIcl / 50u * 50u;
++	fFastFccMa = fastFcc < 500 ? 500 : fastFcc > 3000 ? 3000 : fastFcc / 50u * 50u;
+ 	fReal = real == 1 && (fSid == 0 ? sweet_i2c1_init() == 0 : sweet_spmi_init() == 0);
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
+ 	poll();
+@@ -611,6 +737,7 @@
+ 		fLoop->removeEventSource(fTimer);
+ 		fTimerAdded = false;
+ 	}
++	fastRestore(fSid, "stop");      /* 0327: not the next boot's problem */
+ 	IOPMPowerSource::stop(provider);
+ }
+ 
