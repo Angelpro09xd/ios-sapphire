@@ -5171,6 +5171,28 @@ my_glShaderSource(void *context, GLuint shader, GLsizei count, const GLchar *con
 	for (GLsizei i = 0; i < count; i++) {
 		strncat(text, strings[i], lengths != NULL && lengths[i] >= 0 ? (size_t)lengths[i] : strlen(strings[i]));
 	}
+	/*
+	 * 0.1.9: an app's own "#version". The rewrite below is for GLSL ES 1.00 (CoreAnimation's and old games'):
+	 * it puts "#version 300 es" first, so a shader that already has a #version got a second one after other
+	 * text -- "#version must appear on the first line", nothing linked, and an ES 3 app (GLSpin) drew only its
+	 * clear. A GLSL ES 3.00+ shader goes to Mesa as the app wrote it; "#version 100" is blanked and rewritten.
+	 */
+	{
+		char *v = text + strspn(text, " \t\r\n");
+
+		if (strncmp(v, "#version", 8) == 0) {
+			long version = strtol(v + 8, NULL, 10);
+
+			if (version >= 300) {
+				free((void *)e->sources[shader % 256]);
+				e->sources[shader % 256] = text;
+				glShaderSource(shader, count, strings, lengths);
+				EAGL_LEAVE(e, 0x12a0);
+				return;
+			}
+			memset(v, ' ', strcspn(v, "\n"));       /* "#version 100": ours replaces it */
+		}
+	}
 	/* "#extension" lines must stay ahead of everything that is not the preprocessor's: they move to the top */
 	head = text + size;
 	strcpy(head, parts[0]);
