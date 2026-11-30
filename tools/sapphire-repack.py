@@ -65,11 +65,15 @@ for kv in a.adt:
     name = k.encode().ljust(32, b'\0')
     n, at = 0, adt.find(name)
     while at >= 0:
-        if struct.unpack_from('<I', adt, at + 32)[0] & 0x7fffffff == 4:
+        ln = struct.unpack_from('<I', adt, at + 32)[0] & 0x7fffffff
+        if ln == 4:
             struct.pack_into('<I', adt, at + 36, int(v, 0))
             n += 1
+        elif ln == 8:       # u64 properties: /chosen dram-base, dram-size
+            struct.pack_into('<Q', adt, at + 36, int(v, 0))
+            n += 1
         at = adt.find(name, at + 1)
-    assert n > 0, 'no 4-byte ADT property ' + k
+    assert n > 0, 'no 4- or 8-byte ADT property ' + k
     print('ADT: %s = %s (%d)' % (k, v, n))
 
 t = tempfile.mkdtemp()
