@@ -10,7 +10,7 @@
  * -selectionChanged, -notificationOccurred:) vibrate themselves only if UIKit did not reach _playFeedback:.
  * Keyboard: -[_UIKBFeedbackGenerator actionOccurred:(atLocation:)], when the keyboard's haptic feedback is
  * on (Settings > Sounds & Haptics > Keyboard Feedback, com.apple.keyboard.preferences, or the Huella app).
- * Mapping (ERM pulses): light 15, medium 30, heavy 45, soft 18, rigid 25 ms, selection 12, keyboard 14,
+ * Mapping (ERM pulses): light 26, medium 38, heavy 52, soft 28, rigid 34 ms, selection 22, keyboard 22 (vibd.c, 0.1.9),
  * success / warning / error patterns.
  *
  * AudioServicesPlaySystemSound(WithCompletion) / AudioServicesPlayAlertSound(WithCompletion), hooked where they

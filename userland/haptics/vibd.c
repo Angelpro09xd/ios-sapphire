@@ -2,8 +2,8 @@
  * vibd: the vibration motor (kernel 0263's PM7250B LDO vibrator, an ERM: no LRA, so haptics are short pulses)
  * for every process, through darwin notifications -- nobody else touches the sysctls.
  *
- *   com.sapphire.vib.<preset>   tap 20, light 15, medium 30, heavy 45, selection 12, keyboard 14, soft 18,
- *                               rigid 25, long 400, success 30,60,30, warning 40,80,40, error 50,60,50,60,50,
+ *   com.sapphire.vib.<preset>   tap 32, light 26, medium 38, heavy 52, selection 22, keyboard 22, soft 28,
+ *                               rigid 34, long 400, success 30,60,30, warning 40,80,40, error 50,60,50,60,50,
  *                               notify 150,120,150, ring 800,400,800 (once)
  *   com.sapphire.vib.ms         on for the notify state's ms (cap 2000; 0 stops)
  *   com.sapphire.vib.pat        a pattern packed in the notify state: byte i = step i in 10 ms units
@@ -159,8 +159,12 @@ ring_start(void)
 }
 
 static const struct { const char *name, *pattern; } presets[] = {
-	{ "tap", "20" }, { "light", "15" }, { "medium", "30" }, { "heavy", "45" }, { "selection", "12" },
-	{ "keyboard", "14" }, { "soft", "18" }, { "rigid", "25" }, { "long", "400" },
+	/*
+	 * 0.1.9: the short ones were 12-20 ms, barely felt (testers: home-screen haptics "barely there"): an ERM
+	 * needs ~20-30 ms just to spin up. Raised so even a selection tick is a real buzz.
+	 */
+	{ "tap", "32" }, { "light", "26" }, { "medium", "38" }, { "heavy", "52" }, { "selection", "22" },
+	{ "keyboard", "22" }, { "soft", "28" }, { "rigid", "34" }, { "long", "400" },
 	{ "success", "30,60,30" }, { "warning", "40,80,40" }, { "error", "50,60,50,60,50" },
 	{ "notify", "150,120,150" }, { "ring", RING_PATTERN },
 };

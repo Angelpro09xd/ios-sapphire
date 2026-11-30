@@ -67,6 +67,10 @@ export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/usr/bin:/bin:/usr/sbin
 D=$1
 V=$(cat $D/VERSION)
 echo "Sapphire update $V"
+# launchd reads its job cache at boot, before this runs: what the steps change there takes effect at the
+# next boot. Its checksum before and after the steps tells whether one more restart is needed (below).
+LC=/System/Library/xpc/launchd.plist
+lc_before=$(cksum < $LC 2>/dev/null || true)
 # the per-boot script keeps this phone's iOS version and build (filled in at install)
 old=/redwood/bin/sapphire-firstboot.sh
 ver=$(sed -n 's/^VERSION=\([^ ]*\).*/\1/p' $old 2>/dev/null | head -1)
@@ -96,6 +100,27 @@ done
 for s in /redwood/boot.d/*.sh; do
 	[ -f "$s" ] && bash "$s" || true
 done
+# 0.1.9: one automatic restart when the launchd cache changed (0.1.8 asked testers to restart by hand).
+# It cannot happen in here: sapphire-update.sh records the update as applied only after this script
+# exits 0, and a restart before that would apply it again at every boot. So a detached job waits until
+# this update is recorded (its name in /var/root/.sapphire-updates), then restarts once; a per-version
+# marker keeps it from ever doing that twice. A plain restart keeps the active slot: iOS comes back.
+lc_after=$(cksum < $LC 2>/dev/null || true)
+RB=/var/root/.sapphire-update-restarted-$V
+if [ "$lc_before" != "$lc_after" ] && [ ! -e $RB ]; then
+	touch $RB
+	echo "launchd's job cache changed: iOS restarts once when this update is recorded"
+	nohup bash -c "
+		for i in \$(seq 1 120); do
+			grep -q 'sapphire-update-$V' /var/root/.sapphire-updates 2>/dev/null && break
+			sleep 1
+		done
+		sleep 5
+		sync
+		/var/jb/usr/sbin/sysctl kern.sweet_reboot_mode=0 >/dev/null 2>&1
+		/var/jb/sbin/reboot 2>/dev/null || launchctl reboot system
+	" >/dev/null 2>&1 &
+fi
 echo "Sapphire update $V applied"
 EOF
 echo "$V" > $T/VERSION
