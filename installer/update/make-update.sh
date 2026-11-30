@@ -39,6 +39,7 @@ bash $I/../userland/tweaks/safari/build.sh $R/private/var/jb/usr/lib/TweakInject
 LDID=$(find ~/tools-dl/ldid -type f -name ldid | head -1) SDK=$HOME/sdks/theos-sdks/iPhoneOS16.5.sdk \
 	bash $I/../userland/tweaks/displaylink/build.sh $R/private/var/jb/usr/lib/TweakInject >/dev/null
 LDID=$(find ~/tools-dl/ldid -type f -name ldid | head -1) SDK=$HOME/sdks/theos-sdks/iPhoneOS16.5.sdk 	bash $I/../userland/tweaks/heif/build.sh $R/private/var/jb/usr/lib/TweakInject >/dev/null
+bash $I/../userland/tweaks/SapphireLaunchImage/build.sh $R/private/var/jb/usr/lib/TweakInject >/dev/null
 # iOS's dual-boot app (Restart into Android / Update Sapphire): replaces /Applications/Android.app
 LDID=$(find ~/tools-dl/ldid -type f -name ldid | head -1) bash $I/../userland/dualboot/build-ios-app.sh >/dev/null
 mkdir -p $R/Applications
