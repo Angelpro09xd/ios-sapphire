@@ -7,7 +7,9 @@
 #   screen TEXT [FRAC]    the phone's status line (and progress bar, 0..1)
 #   screen-on             the installer's own screen instead of OrangeFox's
 #   part BYTES            iosroot BYTES, userdata the rest (Android's data is lost; restart the recovery after)
-#   format-data           a fresh userdata for Android (after part, in the restarted recovery)
+#   remove                iOS taken off: its slot's boot gets Android's again, iosroot goes back into userdata
+#                         (the phone's own table; Android's data is lost; restart the recovery, then format-data)
+#   format-data           a fresh userdata for Android (after part or remove, in the restarted recovery)
 #   format                a fresh HFSX volume on iosroot (iOS erased)
 #   recv NAME SIZE        the PC sends (sapphire-recv, adb forward) to: the disk image NAME (root|sysos|appos, kept in the volume's free tail)
 #                         or overlay (the release's files, to /tmp)
@@ -156,6 +158,39 @@ cmd_part() {
 	# the recovery may leave the disk read-only: made writable as `blockdev --setrw` (sapphire-part does it too)
 	blockdev --setrw $DISK 2>/dev/null
 	sapphire-part $DISK split "$want"
+	rc=$?
+	[ $rc = 3 ] || fail "$(t "no se pudo cambiar la tabla de particiones ($rc)" "the partition table could not be changed ($rc)")"
+	echo "REBOOT"
+}
+
+# iOS off the phone: what install did, undone. Its slot's boot partition holds iOS's kernel (cmd_kernel): it
+# gets a copy of Android's boot, so a slot switch (an OTA, a failed boot) starts Android, never iOS. Then the
+# split is undone (sapphire-part merge): userdata gets its original entry and the whole space back. Android's
+# data is lost, as with part: userdata now starts where iOS was. The recovery must restart before format-data.
+cmd_remove() {
+	step "$(t "Quitando iOS" "Removing iOS")"
+	a=$(getprop ro.boot.slot_suffix | tr -d _)
+	s=$(ios_slot)
+	[ -n "$a" ] && [ -n "$s" ] || fail "$(t "no se sabe qué slot usa Android (ro.boot.slot_suffix vacío)" "Android's slot is unknown (ro.boot.slot_suffix is empty)")"
+	sapphire-part $DISK info | grep -q '^iosroot_index=[0-9]' || fail "$(t "iOS no está instalado en este teléfono (no hay partición iosroot)" "iOS is not installed on this phone (there is no iosroot partition)")"
+	ab=/dev/block/by-name/boot_$a
+	ib=/dev/block/by-name/boot_$s
+	[ -b $ab ] && [ -b $ib ] || fail "$(t "no existen boot_$a y boot_$s" "boot_$a and boot_$s do not exist")"
+	[ "$(head -c 8 $ab)" = "ANDROID!" ] || fail "$(t "boot_$a (Android) no tiene una imagen de arranque" "boot_$a (Android's) holds no boot image")"
+	[ "$(size_of $ab)" = "$(size_of $ib)" ] || fail "$(t "boot_$a y boot_$s no miden lo mismo" "boot_$a and boot_$s differ in size")"
+	echo "$(t "Android usa el slot $a; el kernel de iOS estaba en boot_$s" "Android uses slot $a; iOS's kernel was in boot_$s")"
+	dd if=$ab of=$ib bs=$MIB conv=fsync 2>/dev/null || fail "$(t "no se pudo escribir boot_$s" "boot_$s could not be written")"
+	cmp -s $ab $ib || fail "$(t "boot_$s no quedó igual que boot_$a" "boot_$s did not end up equal to boot_$a")"
+	echo "boot_$s: $(t "ahora es el boot de Android" "now Android's boot")"
+	# nothing of LUN 0's userdata may be in use
+	for m in /data /sdcard /data/media; do
+		umount $m 2>/dev/null
+	done
+	if grep -q " /data " /proc/mounts; then
+		fail "$(t "no se pudo desmontar /data" "/data could not be unmounted")"
+	fi
+	blockdev --setrw $DISK 2>/dev/null
+	sapphire-part $DISK merge
 	rc=$?
 	[ $rc = 3 ] || fail "$(t "no se pudo cambiar la tabla de particiones ($rc)" "the partition table could not be changed ($rc)")"
 	echo "REBOOT"
@@ -686,6 +721,7 @@ lang) echo "$1" > $S/lang; echo OK ;;
 screen) screen_set "$1" "$2"; echo OK ;;
 screen-on) cmd_screen_on ;;
 part) cmd_part "$1" ;;
+remove) cmd_remove ;;
 format-data) cmd_format_data ;;
 format) cmd_format ;;
 recv) cmd_recv "$1" "$2" ;;
@@ -694,5 +730,5 @@ kernel) cmd_kernel "$1" ;;
 rtc) cmd_rtc "$1" ;;
 update) cmd_update "$1" "$2" ;;
 finish) cmd_finish ;;
-*) echo "usage: sapphire.sh info|check|screen|screen-on|part|format-data|format|recv|build|kernel|finish"; exit 2 ;;
+*) echo "usage: sapphire.sh info|check|screen|screen-on|part|remove|format-data|format|recv|build|kernel|finish"; exit 2 ;;
 esac

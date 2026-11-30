@@ -82,6 +82,8 @@ namespace Sapphire
 		long iosBytes;
 		bool bootIos;
 		bool updateMode;        /* update Sapphire: iOS and its data kept, the iOS and Storage steps skipped */
+		bool removeMode;        /* remove iOS: the split undone, all the space Android's again; iOS and Storage skipped */
+		bool ShortPath { get { return updateMode || removeMode; } }
 
 		public MainForm(string local)
 		{
@@ -118,7 +120,7 @@ namespace Sapphire
 			next.Bounds = new Rectangle(S(832), S(598), S(156), S(48));
 			prev.Kind = Pill.Tonal;
 			prev.Icon = Icons.Back;
-			prev.Click += delegate { if (!busy && current > 0) Show(updateMode && current == 4 ? 1 : current - 1); };
+			prev.Click += delegate { if (!busy && current > 0) Show(ShortPath && current == 4 ? 1 : current - 1); };
 			next.Click += delegate { Next(); };
 			back.Controls.Add(prev);
 			back.Controls.Add(next);
@@ -223,6 +225,17 @@ namespace Sapphire
 					b.Save(Path.Combine(dir, "page" + i + ".png"));
 				}
 			}
+			/* remove mode: its choice, the phone page, its confirmation */
+			f.removeMode = true;
+			foreach (int i in new int[] { 0, 1, 4 }) {
+				f.Show(i);
+				Application.DoEvents();
+				using (Bitmap b = new Bitmap(f.back.Width, f.back.Height)) {
+					f.back.DrawToBitmap(b, new Rectangle(0, 0, b.Width, b.Height));
+					b.Save(Path.Combine(dir, "remove" + i + ".png"));
+				}
+			}
+			f.removeMode = false;
 			/* the page transition half-way (back to Espacio, which does nothing on its own), from the screen */
 			Anim.Off = false;
 			f.demo = false;
@@ -270,7 +283,7 @@ namespace Sapphire
 			back.Controls.Add(page);
 			prev.Visible = i > 0 && i < 5;
 			prev.JoinRight = next.JoinLeft = i > 0 && i < 5;
-			next.Text = i == 4 ? (updateMode ? L.T("Actualizar", "Update") : L.T("Instalar", "Install")) : i == 5 ? L.T("Cerrar", "Close") : i == 0 ? L.T("Empezar", "Start") : L.T("Siguiente", "Next");
+			next.Text = i == 4 ? (updateMode ? L.T("Actualizar", "Update") : removeMode ? L.T("Quitar iOS", "Remove iOS") : L.T("Instalar", "Install")) : i == 5 ? L.T("Cerrar", "Close") : i == 0 ? L.T("Empezar", "Start") : L.T("Siguiente", "Next");
 			next.Tint = i == 4 ? Theme.Danger : Theme.Accent;
 			next.Icon = i == 4 ? Icons.Download : i == 5 ? Icons.Check : Icons.Forward;
 			next.IconAfter = i < 4;
@@ -290,14 +303,14 @@ namespace Sapphire
 				Close();
 				return;
 			}
-			Show(updateMode && current == 1 ? 4 : current + 1);
+			Show(ShortPath && current == 1 ? 4 : current + 1);
 		}
 
 		void Nav()
 		{
 			bool ok = true;
 			switch (current) {
-			case 1: ok = phone != null && (!updateMode || phone.HasIos); break;
+			case 1: ok = phone != null && (!ShortPath || phone.HasIos); break;
 			case 2: ok = ipsw != null && kernel != null; break;
 			case 3: ok = iosBytes > 0; break;
 			case 4: ok = confirmOk; break;
@@ -324,25 +337,34 @@ namespace Sapphire
 			p.Cards.Add(new RectangleF(S(18), S(124), S(696), S(240)));
 			Add(p, new Txt(body, 11, FontStyle.Regular, Theme.Text), 34, 142, 670, 214);
 			Add(p, new Txt(L.T("Sapphire: Angelpro09xd y colaboradores · Kernel XNU de Apple (código abierto) · OrangeFox · Magisk · Procursus/ElleKit\n", "Sapphire: Angelpro09xd and contributors · Apple's XNU kernel (open source) · OrangeFox · Magisk · Procursus/ElleKit\n") +
-			    L.T("Sapphire no está afiliado a Apple ni a Xiaomi.", "Sapphire is not affiliated with Apple or Xiaomi."), 9, FontStyle.Regular, Theme.Dim), 34, 470, 680, 50);
+			    L.T("Sapphire no está afiliado a Apple ni a Xiaomi.", "Sapphire is not affiliated with Apple or Xiaomi."), 9, FontStyle.Regular, Theme.Dim), 34, 490, 680, 46);
 			if (local != null) {
-				Add(p, new Txt(L.T("Archivos de Sapphire desde esta carpeta: ", "Sapphire's files from this folder: ") + local, 9, FontStyle.Italic, Theme.Warn), 34, 520, 680, 24);
+				Add(p, new Txt(L.T("Archivos de Sapphire desde esta carpeta: ", "Sapphire's files from this folder: ") + local, 9, FontStyle.Italic, Theme.Warn), 34, 536, 680, 24);
 			}
 			/* install from scratch, or update what is installed */
 			RadioButton mi = Add(p, new M3Radio(), 26, 378, 680, 34);
 			mi.Text = L.T("Instalar iOS desde cero", "Install iOS from scratch");
 			RadioButton mu = Add(p, new M3Radio(), 26, 412, 680, 34);
 			mu.Text = L.T("Actualizar Sapphire (iOS, tus apps y tus datos se conservan; sin IPSW)", "Update Sapphire (iOS, your apps and your data are kept; no IPSW)");
-			foreach (RadioButton r in new RadioButton[] { mi, mu }) {
+			RadioButton mr = Add(p, new M3Radio(), 26, 446, 680, 34);
+			mr.Text = L.T("Quitar iOS y devolver todo el espacio a Android (borra los datos de Android)", "Remove iOS and give all the space back to Android (erases Android's data)");
+			foreach (RadioButton r in new RadioButton[] { mi, mu, mr }) {
 				r.BackColor = Color.Transparent;
 				r.ForeColor = Theme.Text;
 			}
-			mi.Checked = !updateMode;
+			mi.Checked = !updateMode && !removeMode;
 			mu.Checked = updateMode;
+			mr.Checked = removeMode;
 			mu.CheckedChanged += delegate {
 				updateMode = mu.Checked;
 				if (updateMode) {
 					bootIos = true;
+				}
+			};
+			mr.CheckedChanged += delegate {
+				removeMode = mr.Checked;
+				if (removeMode) {
+					bootIos = false;
 				}
 			};
 			return p;
@@ -510,8 +532,9 @@ namespace Sapphire
 		{
 			phoneState.Text = L.T("Sapphire está cargado en el teléfono ✓", "Sapphire is loaded on the phone ✓");
 			phoneDetail.Text = L.T("Dispositivo: ", "Device: ") + phone.Device + L.T("   ·   Android en el slot ", "   ·   Android in slot ") + phone.AndroidSlot + "\n" +
-			    (phone.HasIos ? L.T("iOS instalado ahora: ", "iOS installed now: ") + Fmt.Gb(phone.IosBytes) + L.T(" (se borrará y se instalará de nuevo)", " (it will be erased and installed again)") : L.T("iOS no está instalado: se le hará sitio en el paso Espacio.", "iOS is not installed: room is made for it in the Storage step.")) + "\n" +
-			    L.T("Espacio para repartir: ", "Space to split: ") + Fmt.Gb(phone.Total);
+			    (removeMode ? (phone.HasIos ? L.T("iOS instalado ahora: ", "iOS installed now: ") + Fmt.Gb(phone.IosBytes) + L.T(" (se quitará y Android recupera ese espacio)", " (it will be removed and Android gets that space back)") : L.T("iOS no está instalado en este teléfono: no hay nada que quitar.", "iOS is not installed on this phone: there is nothing to remove.")) :
+			    phone.HasIos ? L.T("iOS instalado ahora: ", "iOS installed now: ") + Fmt.Gb(phone.IosBytes) + L.T(" (se borrará y se instalará de nuevo)", " (it will be erased and installed again)") : L.T("iOS no está instalado: se le hará sitio en el paso Espacio.", "iOS is not installed: room is made for it in the Storage step.")) + "\n" +
+			    (removeMode ? L.T("Android tendrá en total: ", "Android will have in all: ") : L.T("Espacio para repartir: ", "Space to split: ")) + Fmt.Gb(phone.Total);
 			phoneAction.Visible = false;
 			phoneBar.Visible = false;
 			phoneLoader.Done = true;
@@ -666,6 +689,9 @@ namespace Sapphire
 			if (updateMode) {
 				return ConfirmUpdate(p);
 			}
+			if (removeMode) {
+				return ConfirmRemove(p);
+			}
 			string s =
 			    "•  iOS " + ipsw.Version + " (" + ipsw.Build + L.T(") se instala de cero en una partición de ", ") is installed from scratch in a partition of ") + Fmt.Gb(iosBytes) + ".\n" +
 			    "•  Kernel: " + (kernel == Installer.ReleaseKernel ? L.T("el de la release (", "the release's (") + Installer.KernelAsset + ")" : Path.GetFileName(kernel)) + ".\n" +
@@ -734,6 +760,34 @@ namespace Sapphire
 			return p;
 		}
 
+		GlassPage ConfirmRemove(GlassPage p)
+		{
+			string s =
+			    L.T("•  Se quita iOS: su partición (", "•  iOS is removed: its partition (") + Fmt.Gb(phone.IosBytes) + L.T(") vuelve a Android, que tendrá ", ") goes back to Android, which will have ") + Fmt.Gb(phone.Total) + ".\n" +
+			    L.T("•  La tabla de particiones queda como la de fábrica, y el slot de iOS vuelve a arrancar Android.\n", "•  The partition table is the factory one again, and iOS's slot boots Android again.\n") +
+			    L.T("•  SE BORRAN TODOS LOS DATOS DE ANDROID (apps, fotos, todo): Android queda como recién instalado.\n", "•  ALL OF ANDROID'S DATA IS ERASED (apps, photos, everything): Android will be like freshly installed.\n") +
+			    L.T("•  El sistema Android (la ROM) no se toca.\n", "•  The Android system (the ROM) is not touched.\n");
+			p.Cards.Add(new RectangleF(S(18), S(122), S(696), S(130)));
+			Add(p, new Txt(s, 11, FontStyle.Regular, Theme.Text), 34, 138, 670, 108);
+			confirmOk = false;
+			CheckBox c1 = Add(p, new M3Check(), 26, 284, 680, 34);
+			c1.Text = L.T("Entiendo que iOS y todo lo que tiene se borran", "I understand iOS and everything in it is erased");
+			CheckBox c2 = Add(p, new M3Check(), 26, 318, 680, 34);
+			c2.Text = L.T("Entiendo que se borran todos los datos de Android (he hecho una copia)", "I understand all of Android's data is erased (I have a backup)");
+			c2.ForeColor = Theme.Danger;
+			foreach (CheckBox c in new CheckBox[] { c1, c2 }) {
+				c.BackColor = Color.Transparent;
+				if (c != c2) {
+					c.ForeColor = Theme.Text;
+				}
+				c.CheckedChanged += delegate { confirmOk = c1.Checked && c2.Checked; Nav(); };
+			}
+			Add(p, new Txt(L.T("Al terminar, el teléfono arranca Android como recién instalado. Puedes desinstalar OrangeFox si ya no lo quieres.", "When it is done, the phone starts Android as freshly installed. You can uninstall OrangeFox if you no longer want it."), 10.5f, FontStyle.Regular, Theme.Dim), 34, 370, 670, 50);
+			Add(p, new Note(L.T("No desconectes el cable mientras se quita iOS.", "Do not unplug the cable while iOS is being removed."), Theme.Warn), 18, 486, 696, 50);
+			Nav();
+			return p;
+		}
+
 		/* ---- Instalación ---- */
 		Txt instTitle, instStep;
 		Bar instBar;
@@ -742,7 +796,7 @@ namespace Sapphire
 
 		GlassPage Install()
 		{
-			GlassPage p = NewPage(updateMode ? L.T("Actualizando", "Updating") : L.T("Instalando", "Installing"), null);
+			GlassPage p = NewPage(updateMode ? L.T("Actualizando", "Updating") : removeMode ? L.T("Quitando iOS", "Removing iOS") : L.T("Instalando", "Installing"), null);
 			instTitle = p.Controls[0] as Txt;
 			instStep = Add(p, new Txt("", 13, FontStyle.Bold, Theme.Text), 34, 80, 670, 34);
 			instBar = Add(p, new Bar(), 34, 122, 664, 12);
@@ -765,6 +819,7 @@ namespace Sapphire
 			plan.BootIos = bootIos;
 			plan.LocalRelease = local;
 			plan.Update = updateMode;
+			plan.Remove = removeMode;
 			if (plan.Kernel == null) {
 				plan.Kernel = Installer.ReleaseKernel;
 			}
@@ -795,7 +850,8 @@ namespace Sapphire
 					if (err == null) {
 						installed = true;
 						instTitle.Text = L.T("¡Listo!", "Done!");
-						instStep.Text = updateMode ? (bootIos ? L.T("iOS está arrancando y aplicará la actualización.", "iOS is starting and will apply the update.") :
+						instStep.Text = removeMode ? L.T("iOS se ha quitado. Android arranca como recién instalado, con todo el espacio.", "iOS has been removed. Android starts as freshly installed, with all the space.") :
+						    updateMode ? (bootIos ? L.T("iOS está arrancando y aplicará la actualización.", "iOS is starting and will apply the update.") :
 						    L.T("El teléfono vuelve a Android. La actualización se aplica al arrancar iOS.", "The phone goes back to Android. The update is applied when iOS starts.")) :
 						    bootIos ? L.T("iOS está arrancando. El primer arranque puede tardar 15 minutos: no lo reinicies.", "iOS is starting. The first boot can take 15 minutes: do not restart it.") :
 						    L.T("El teléfono vuelve a Android. Abre Sapphire Dual Boot para ir a iOS (el primer arranque tarda hasta 15 min).", "The phone goes back to Android. Open Sapphire Dual Boot to go to iOS (the first boot takes up to 15 min).");

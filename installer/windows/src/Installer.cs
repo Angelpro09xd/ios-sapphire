@@ -55,6 +55,7 @@ namespace Sapphire
 		public bool BootIos;            /* start iOS when done (else Android, with the app installed) */
 		public string LocalRelease;     /* developer: a folder with the release files instead of GitHub */
 		public bool Update;             /* update mode: iOS and its data kept; an update (.supdate) + the kernel */
+		public bool Remove;             /* remove iOS: the split undone, Android formatted, nothing sent */
 	}
 
 	class Installer
@@ -87,7 +88,66 @@ namespace Sapphire
 			L.T("Instalar el kernel", "Install the kernel"),
 			L.T("Terminar", "Finish"),
 		};
+		public static readonly string[] RemoveStepTitles = {
+			L.T("Preparar el teléfono", "Prepare the phone"),
+			L.T("Quitar iOS", "Remove iOS"),
+			L.T("Formatear Android", "Format Android"),
+			L.T("Terminar", "Finish"),
+		};
 		public string[] Titles = StepTitles;
+
+		/* remove mode: iOS's slot boots Android again, iosroot goes back into userdata (the phone's own table),
+		 * OrangeFox restarts to read it, userdata is formatted, Android starts */
+		void RunRemove(Plan plan, CancellationToken ct)
+		{
+			Titles = RemoveStepTitles;
+			Step(0);
+			string st;
+			if (Adb.State(out st) != "recovery" || Adb.Shell("test -x " + Sh + " && echo ok").Trim() != "ok") {
+				throw new Exception(L.T("El teléfono ya no está en OrangeFox con Sapphire cargado. Vuelve al paso Teléfono.", "The phone is no longer in OrangeFox with Sapphire loaded. Go back to the Phone step."));
+			}
+			Phone("shell " + Sh + " check", null, 0, ct);
+			Phone("shell " + Sh + " screen-on", null, 0, ct);
+			Screen(L.T("Quitando iOS: no desconectes el cable", "Removing iOS: do not unplug the cable"));
+
+			/* a remove that stopped after the table was written: remembered on this PC, formatted at the next run */
+			string pending = Path.Combine(Paths.Data, "format-pending-" + (Adb.Serial ?? "phone"));
+			Step(1);
+			PhoneInfo now = PhoneInfo.Parse(Adb.Shell(Sh + " info"));
+			if (now.HasIos) {
+				Phone("shell " + Sh + " remove", null, 0, ct, 3);
+				Directory.CreateDirectory(Paths.Data);
+				File.WriteAllText(pending, DateTime.Now.ToString("s"));
+				Say(L.T("Reiniciando OrangeFox para leer la tabla de particiones", "Restarting OrangeFox to read the partition table"));
+				string ro;
+				Adb.Run(Paths.Adb, "reboot recovery", out ro, 30000);
+				Thread.Sleep(5000);
+				if (!WaitFor("recovery", 180, ct)) {
+					throw new Exception(L.T("OrangeFox no volvió. iOS ya está quitado: vuelve a abrir el instalador con el teléfono en OrangeFox y elige Quitar iOS para terminar (formatear Android).", "OrangeFox did not come back. iOS is already removed: open the installer again with the phone in OrangeFox and choose Remove iOS to finish (format Android)."));
+				}
+				LastInfo = LoadZip(plan.LocalRelease, delegate(string s, double f) { Say(s); }, ct);
+				Phone("shell " + Sh + " screen-on", null, 0, ct);
+				if (LastInfo.HasIos) {
+					throw new Exception(L.T("Tras reiniciar, el teléfono aún ve la partición de iOS. No se ha formateado nada.", "After the restart the phone still sees iOS's partition. Nothing was formatted."));
+				}
+			} else if (File.Exists(pending)) {
+				Say(L.T("iOS ya se quitó en un intento anterior; falta formatear Android.", "iOS was removed by an earlier run; Android still has to be formatted."));
+			} else {
+				throw new Exception(L.T("iOS no está instalado en este teléfono: no hay nada que quitar.", "iOS is not installed on this phone: there is nothing to remove."));
+			}
+
+			Step(2);
+			Screen(L.T("Formateando Android", "Formatting Android"));
+			Phone("shell " + Sh + " format-data", null, 0, ct);
+			File.Delete(pending);
+
+			Step(3);
+			Screen(L.T("Terminado", "Done"));
+			Phone("shell " + Sh + " finish", null, 0, ct);
+			Restart(plan, null, ct, null);
+			Say(L.T("Android arranca como recién instalado (el primer arranque tarda unos minutos).", "Android starts as freshly installed (the first boot takes a few minutes)."));
+			Frac(1);
+		}
 
 		void Say(string s) { if (Log != null) Log(s); }
 		void Step(int i) { if (StepStarted != null) StepStarted(i, Titles[i]); Frac(0); }
@@ -398,6 +458,10 @@ namespace Sapphire
 		{
 			if (plan.Update) {
 				RunUpdate(plan, ct);
+				return;
+			}
+			if (plan.Remove) {
+				RunRemove(plan, ct);
 				return;
 			}
 			Step(0);

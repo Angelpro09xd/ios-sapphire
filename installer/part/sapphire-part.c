@@ -10,6 +10,11 @@
  *   sapphire-part DEV split BYTES     iosroot made BYTES (MiB-aligned), userdata the rest; both GPT copies
  *                                     rewritten (backup first). Android's data is lost: userdata is
  *                                     formatted after, once the recovery has restarted.
+ *   sapphire-part DEV merge           split's inverse (iOS removed): iosroot -- the phone's original userdata
+ *                                     entry, its GUIDs kept -- gets the name userdata back and the whole
+ *                                     space again; the entry split added is cleared. The table is the
+ *                                     phone's own again. Android's data is lost (userdata now starts
+ *                                     where iOS was): formatted after, once the recovery has restarted.
  * Exit 0 (info); 1 on an error (nothing written); 3: written (the recovery must restart to see it).
  */
 #include <errno.h>
@@ -101,14 +106,17 @@ int
 main(int argc, char **argv)
 {
 	if (argc < 3) {
-		fprintf(stderr, "usage: sapphire-part DEV info | DEV split BYTES\n");
+		fprintf(stderr, "usage: sapphire-part DEV info | DEV split BYTES | DEV merge\n");
 		return 2;
 	}
-	int split = !strcmp(argv[2], "split");
+	int split = !strcmp(argv[2], "split"), merge = !strcmp(argv[2], "merge");
+	if (!split && !merge && strcmp(argv[2], "info")) {
+		fail("unknown command");
+	}
 	if (split && argc < 4) {
 		fail("split needs BYTES");
 	}
-	fd = open(argv[1], split ? O_RDWR : O_RDONLY);
+	fd = open(argv[1], split || merge ? O_RDWR : O_RDONLY);
 	if (fd < 0) {
 		fail("cannot open the disk");
 	}
@@ -162,7 +170,7 @@ main(int argc, char **argv)
 	if (I && ie + 1 != us) {
 		fail("iosroot and userdata are not back to back");
 	}
-	if (!split) {
+	if (!split && !merge) {
 		printf("sector=%u\n", ss);
 		printf("iosroot_bytes=%llu\n", I ? (unsigned long long)((ie - is + 1) * ss) : 0ull);
 		printf("iosroot_index=%d\n", ios);
@@ -171,10 +179,25 @@ main(int argc, char **argv)
 		return 0;
 	}
 
-	uint64_t want = strtoull(argv[3], NULL, 10);
 	uint64_t start = I ? is : us, end = ue;           /* the space shared */
+	uint64_t n = 0;                                    /* iOS's sectors after this */
+	if (merge) {
+		if (!I) {
+			fail("there is no iosroot partition: iOS is not installed");
+		}
+		/* split's inverse: iosroot is the entry that was userdata before the split (type and unique GUIDs,
+		 * attributes); the entry split added after it is the one cleared */
+		if (memcmp(I, U, 16) || le64(I + 48) != le64(U + 48)) {
+			fail("iosroot and userdata differ in type or attributes: not the table split made");
+		}
+		set_name(I, "userdata");
+		put64(I + 40, end);
+		memset(U, 0, 128);
+		goto write;
+	}
+	uint64_t want = strtoull(argv[3], NULL, 10);
 	uint64_t mib = (1u << 20) / ss;
-	uint64_t n = (want / ss + mib - 1) / mib * mib;
+	n = (want / ss + mib - 1) / mib * mib;
 	uint64_t space = end - start + 1;
 	if (n * ss < MIN_IOS || n >= space || (space - n) * ss < MIN_ANDROID) {
 		fail("that split leaves too little room for iOS or Android");
@@ -204,6 +227,7 @@ main(int argc, char **argv)
 	put64(U + 32, start + n);
 	put64(U + 40, end);
 
+write:;
 	uint32_t crc = sweet_slot_crc32(ents, eb);
 	header_fix(hdr, crc);
 	header_fix(bhdr, crc);
@@ -231,7 +255,11 @@ main(int argc, char **argv)
 	if (ro) {
 		ioctl(fd, BLKROSET, &ro);
 	}
-	printf("STEP iOS %llu MB, Android %llu MB\n", (unsigned long long)(n * ss >> 20), (unsigned long long)((end - start + 1 - n) * ss >> 20));
+	if (merge) {
+		printf("STEP iOS removed: Android %llu MB\n", (unsigned long long)((end - start + 1) * ss >> 20));
+	} else {
+		printf("STEP iOS %llu MB, Android %llu MB\n", (unsigned long long)(n * ss >> 20), (unsigned long long)((end - start + 1 - n) * ss >> 20));
+	}
 
 	/* the kernel keeps the old extents, and the by-name links come from ueventd: the recovery restarts */
 	printf("REBOOT\n");

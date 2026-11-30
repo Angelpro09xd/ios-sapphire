@@ -122,8 +122,21 @@ work. If one of them is missing, open an issue with your HyperOS version and the
 ## 5. Going back
 
 ### Remove iOS
-Boot Android. In Sapphire Dual Boot you can keep using Android only; to give the space back, a later
-release will offer it in the installer. Until then iOS just stays unused in its partition.
+The installer gives all the space back to Android and leaves the phone as it was before Sapphire:
+the partition table is the factory one again, and iOS's boot slot gets a copy of Android's boot, so the
+phone never starts iOS's kernel again.
+
+**This erases all of Android's data** (apps, photos, everything): Android's partition has to start where
+iOS was. Back up first. The Android system itself (your ROM) is not touched.
+
+- **Windows:** run SapphireInstaller.exe, choose *Remove iOS and give all the space back to Android*,
+  connect the phone (it goes to OrangeFox), confirm.
+- **Linux:** `./sapphire-install.sh --remove` (type the word it asks for).
+
+The phone restarts OrangeFox once to read the new table, formats Android's data and boots Android, which
+starts as freshly installed. If it stops half-way after iOS was removed, run the same option again with
+the phone in OrangeFox: it finishes the format. Afterwards you can uninstall OrangeFox if you no longer
+want it.
 
 ### Re-install iOS
 Run the installer again with the same split: iOS is erased and installed from scratch, Android is kept.

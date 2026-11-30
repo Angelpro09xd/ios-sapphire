@@ -4,6 +4,8 @@
 # the release's files (next to this script) and the user's IPSW over adb.
 #
 #   ./sapphire-install.sh /path/to/iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw
+#   ./sapphire-install.sh --update     update what is installed (iOS, its apps and data kept)
+#   ./sapphire-install.sh --remove     remove iOS: all the space back to Android (Android's data is erased)
 #
 # Needs: adb, fastboot, python3 (Arch: pacman -S android-tools python; Debian/Ubuntu: apt install adb fastboot
 # python3). Spanish if $LANG is Spanish, English otherwise.
@@ -33,13 +35,18 @@ ask() { local a; printf '%s ' "$1" >&2; read -r a; printf '%s' "$a"; }
 
 # --update: update mode (iOS, its apps and data kept; no IPSW): the newest *.supdate next to the script
 UPDATE=0
-if [ "${1:-}" = --update ]; then
+REMOVE=0
+if [ "${1:-}" = --remove ]; then
+	# --remove: iOS taken off, the partition table the phone's own again (Android's data is erased)
+	REMOVE=1
+	NEED="$RECOVERY_ZIP"
+elif [ "${1:-}" = --update ]; then
 	UPDATE=1
 	UPD=$(ls -1 "$HERE"/*.supdate 2>/dev/null | sort | tail -1)
 	[ -n "$UPD" ] || die "$(t "No hay ninguna actualización (.supdate) junto al script." "There is no update (.supdate) next to the script.")"
 	NEED="$RECOVERY_ZIP $KERNEL"
 else
-	[ $# -ge 1 ] || die "$(t "Uso: $0 /ruta/a/la.ipsw   (o $0 --update)" "Usage: $0 /path/to/the.ipsw   (or $0 --update)")"
+	[ $# -ge 1 ] || die "$(t "Uso: $0 /ruta/a/la.ipsw   (o $0 --update, o $0 --remove)" "Usage: $0 /path/to/the.ipsw   (or $0 --update, or $0 --remove)")"
 	IPSW=$1
 	[ -f "$IPSW" ] || die "$(t "No existe: $IPSW" "Not found: $IPSW")"
 	NEED="$RECOVERY_ZIP $OVERLAY $KERNEL"
@@ -61,7 +68,7 @@ EOF
 
 # ---------------------------------------------------------------- the IPSW (python: zip + BuildManifest.plist)
 
-if [ $UPDATE = 0 ]; then
+if [ $UPDATE = 0 ] && [ $REMOVE = 0 ]; then
 step "$(t "Leyendo la IPSW" "Reading the IPSW")"
 IPSWINFO=$(python3 - "$IPSW" <<'PY'
 import plistlib, sys, zipfile
@@ -183,7 +190,19 @@ else
 fi
 say "$(t "Espacio para repartir" "Space to split"): $(gb $TOTAL)"
 
-if [ $UPDATE = 1 ]; then
+if [ $REMOVE = 1 ]; then
+	[ "$IOS_BYTES" -gt 0 ] || die "$(t "iOS no está instalado en este teléfono: no hay nada que quitar." "iOS is not installed on this phone: there is nothing to remove.")"
+	step "$(t "Confirmar" "Confirm")"
+	say "•  $(t "Se quita iOS: su partición" "iOS is removed: its partition") ($(gb $IOS_BYTES)) $(t "vuelve a Android, que tendrá" "goes back to Android, which will have") $(gb $TOTAL)."
+	say "•  $(t "La tabla de particiones queda como la de fábrica, y el slot de iOS vuelve a arrancar Android." "The partition table is the factory one again, and iOS's slot boots Android again.")"
+	say "•  $(t "El sistema Android (la ROM) no se toca." "The Android system (the ROM) is not touched.")"
+	printf '\n%s%s%s\n' "$R$B" "$(t "⚠  ESTO BORRA iOS Y TODOS LOS DATOS DE ANDROID (apps, fotos, todo). Haz una copia antes." \
+	    "⚠  THIS ERASES iOS AND ALL OF ANDROID'S DATA (apps, photos, everything). Back up first.")" "$N"
+	WORD=$(t BORRAR ERASE)
+	C=$(ask "$(t "Escribe $WORD para quitar iOS:" "Type $WORD to remove iOS:")")
+	[ "$C" = "$WORD" ] || die "$(t "Cancelado." "Cancelled.")"
+	BOOT_IOS=0
+elif [ $UPDATE = 1 ]; then
 	[ "$IOS_BYTES" -gt 0 ] || die "$(t "iOS no está instalado en este teléfono: instálalo primero (sin --update)." "iOS is not installed on this phone: install it first (without --update).")"
 	step "$(t "Confirmar" "Confirm")"
 	say "•  $(t "Actualización" "Update"): $(basename "$UPD")"
@@ -285,6 +304,30 @@ PY
 step "$(t "Preparar el teléfono" "Prepare the phone")"
 phone check
 adb shell "$SH screen '$(t "Instalando: no desconectes el cable" "Installing: do not unplug the cable")'" >/dev/null
+
+if [ $REMOVE = 1 ]; then
+	step "$(t "Quitar iOS" "Remove iOS")"
+	SERIAL=$(adb get-serialno 2>/dev/null | tr -d '\r')
+	PENDING=${XDG_CACHE_HOME:-$HOME/.cache}/sapphire/format-pending-${SERIAL:-phone}
+	OKRC=3 phone remove
+	mkdir -p "$(dirname "$PENDING")" && date > "$PENDING"
+	say "$(t "Reiniciando OrangeFox para leer la tabla de particiones" "Restarting OrangeFox to read the partition table")"
+	adb reboot recovery
+	sleep 5
+	wait_for recovery 180 || die "$(t "OrangeFox no volvió. iOS ya está quitado: vuelve a ejecutar '$0 --remove' con el teléfono en OrangeFox para terminar." \
+	    "OrangeFox did not come back. iOS is already removed: run '$0 --remove' again with the phone in OrangeFox to finish.")"
+	load_zip
+	[ "$(val iosroot_bytes)" = 0 ] || die "$(t "Tras reiniciar, el teléfono aún ve la partición de iOS. No se ha formateado nada." "After the restart the phone still sees iOS's partition. Nothing was formatted.")"
+	step "$(t "Formatear Android" "Format Android")"
+	phone format-data
+	rm -f "$PENDING"
+	step "$(t "Terminar" "Finish")"
+	phone finish
+	adb reboot
+	printf '\n%s%s%s\n' "$G$B" "$(t "¡Listo! iOS se ha quitado. Android arranca como recién instalado, con todo el espacio." \
+	    "Done! iOS has been removed. Android starts as freshly installed, with all the space.")" "$N"
+	exit 0
+fi
 
 if [ $UPDATE = 1 ]; then
 	step "$(t "Enviar la actualización" "Send the update")"
